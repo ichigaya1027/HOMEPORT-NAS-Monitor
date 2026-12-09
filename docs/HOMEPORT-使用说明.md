@@ -199,20 +199,30 @@ Python 采集器 + 静态 Web 服务
 
 ```bash
 sudo apt update
-sudo apt install -y python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
+sudo apt install -y git python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
 ```
 
 ZFS 在 Debian 通常来自 `contrib`，需要启用 `contrib` 后安装 `zfsutils-linux` 和对应内核 headers。NVIDIA 驱动来自 `non-free` / `non-free-firmware`。
 
 ## 6.2 安装
 
+方式一：从 GitHub 拉源码（推荐）
+
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
-cd nas-monitor
+git clone https://github.com/ichigaya1027/HOMEPORT-NAS-Monitor.git
+cd HOMEPORT-NAS-Monitor
 # 普通 SATA / ZFS 机器：
 sudo env INSTALL_DEPS=1 ./install.sh
 # 有 NVMe 且需要 NVMe SMART：
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
+```
+
+方式二：使用离线发布包
+
+```bash
+unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
+cd nas-monitor
+# 后续 install.sh 命令与上面相同
 ```
 
 `install.sh` 会：
@@ -256,7 +266,7 @@ http://<NAS-IP>:8090/?demo=1
 ## 6.4 升级
 
 ```bash
-cd nas-monitor
+cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 

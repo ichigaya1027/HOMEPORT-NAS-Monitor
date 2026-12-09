@@ -656,16 +656,22 @@ Python 采集器 + 静态 Web 服务
 </ul>
 <p>安装依赖：</p>
 <pre><code class="language-bash">sudo apt update
-sudo apt install -y python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
+sudo apt install -y git python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
 </code></pre>
 <p>ZFS 在 Debian 通常来自 <code>contrib</code>，需要启用 <code>contrib</code> 后安装 <code>zfsutils-linux</code> 和对应内核 headers。NVIDIA 驱动来自 <code>non-free</code> / <code>non-free-firmware</code>。</p>
 <h2 id="62">6.2 安装</h2>
-<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
-cd nas-monitor
+<p>方式一：从 GitHub 拉源码（推荐）</p>
+<pre><code class="language-bash">git clone https://github.com/ichigaya1027/HOMEPORT-NAS-Monitor.git
+cd HOMEPORT-NAS-Monitor
 # 普通 SATA / ZFS 机器：
 sudo env INSTALL_DEPS=1 ./install.sh
 # 有 NVMe 且需要 NVMe SMART：
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
+</code></pre>
+<p>方式二：使用离线发布包</p>
+<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
+cd nas-monitor
+# 后续 install.sh 命令与上面相同
 </code></pre>
 <p><code>install.sh</code> 会：</p>
 <ul>
@@ -697,7 +703,7 @@ curl --noproxy "*" -s http://127.0.0.1:8090/api/health
 <pre><code class="language-text">http://&lt;NAS-IP&gt;:8090/?demo=1
 </code></pre>
 <h2 id="64">6.4 升级</h2>
-<pre><code class="language-bash">cd nas-monitor
+<pre><code class="language-bash">cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 </code></pre>
 <p>不要只覆盖文件：v1.2.5 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>

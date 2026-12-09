@@ -204,7 +204,7 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 ### 方式一：直接看演示
 
 ```bash
-cd nas-monitor
+cd HOMEPORT-NAS-Monitor
 python3 -m http.server 8080
 # 浏览器打开 http://NAS-IP:8080/?demo=1
 ```
@@ -214,7 +214,7 @@ python3 -m http.server 8080
 ### 方式二：运行真实采集
 
 ```bash
-cd nas-monitor
+cd HOMEPORT-NAS-Monitor
 sudo python3 server/nas_monitor.py --host 0.0.0.0 --port 8090
 # 打开 http://NAS-IP:8090/
 ```
@@ -229,7 +229,7 @@ sudo python3 server/nas_monitor.py --host 0.0.0.0 --port 8090
 
 ```bash
 sudo apt update
-sudo apt install -y python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
+sudo apt install -y git python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
 ```
 
 `acl` 提供 `setfacl`，是 v1.2.2 Docker 代理非 root 方案所必需的；`curl` 仅用于文档里的验证命令。
@@ -254,15 +254,26 @@ zpool list
 zfs list
 ```
 
-### 2. 安装为 systemd 服务
+### 2. 获取源码并安装
+
+方式一：从 GitHub 拉源码（推荐）
 
 ```bash
-cd nas-monitor
+git clone https://github.com/ichigaya1027/HOMEPORT-NAS-Monitor.git
+cd HOMEPORT-NAS-Monitor
 sudo chmod +x install.sh
 # 普通 SATA / ZFS 机器：
 sudo env INSTALL_DEPS=1 ./install.sh
 # 有 NVMe 且需要 NVMe SMART：
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
+```
+
+方式二：使用离线发布包
+
+```bash
+unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
+cd nas-monitor
+# 后续 install.sh 命令与上面相同
 ```
 
 手动安装需要自行完成脚本里的账户创建、能力集配置和三个 systemd 单元安装；建议直接使用 `install.sh`，避免漏掉 `homeport` / `homeport-docker` 账户、ACL 服务或 Docker 代理。
@@ -289,7 +300,7 @@ http://<NAS-IP>:8090/
 v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
 
 ```bash
-cd nas-monitor
+cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 
