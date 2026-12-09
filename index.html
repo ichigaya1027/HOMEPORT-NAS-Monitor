@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#080d15">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="HOMEPORT NAS 运行状态中心：温度、CPU、内存、ZFS、SMART 与系统配置实时监控。">
+  <title>HOMEPORT · NAS 状态中心</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="assets/styles.css?v=1.2.5">
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-cpu" viewBox="0 0 24 24">
+      <rect x="5" y="5" width="14" height="14" rx="2.5"></rect>
+      <rect x="9" y="9" width="6" height="6" rx="1"></rect>
+      <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"></path>
+    </symbol>
+    <symbol id="i-memory" viewBox="0 0 24 24">
+      <rect x="3" y="7" width="18" height="10" rx="2"></rect>
+      <path d="M7 10v4M11 10v4M15 10v4M19 10v4M6 17v3M10 17v3M14 17v3M18 17v3M6 4v3M10 4v3M14 4v3M18 4v3"></path>
+    </symbol>
+    <symbol id="i-thermo" viewBox="0 0 24 24">
+      <path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4.5 4.5 0 1 0 4 0Z"></path>
+      <path d="M12 9v7"></path>
+    </symbol>
+    <symbol id="i-database" viewBox="0 0 24 24">
+      <ellipse cx="12" cy="5.5" rx="7.5" ry="3"></ellipse>
+      <path d="M4.5 5.5v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6"></path>
+      <path d="M4.5 11.5v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6"></path>
+    </symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24">
+      <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+      <path d="M3 14h18"></path>
+      <circle cx="17" cy="17" r="1"></circle>
+      <path d="M7 17h5"></path>
+    </symbol>
+    <symbol id="i-network" viewBox="0 0 24 24">
+      <rect x="3" y="15" width="6" height="5" rx="1.5"></rect>
+      <rect x="15" y="15" width="6" height="5" rx="1.5"></rect>
+      <rect x="9" y="4" width="6" height="5" rx="1.5"></rect>
+      <path d="M12 9v3M6 15v-3h12v3"></path>
+    </symbol>
+    <symbol id="i-server" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="18" height="7" rx="2"></rect>
+      <rect x="3" y="14" width="18" height="7" rx="2"></rect>
+      <path d="M7 6.5h.01M7 17.5h.01M11 6.5h4M11 17.5h4"></path>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="M12 3 5 6v5.5c0 4.3 2.9 7.9 7 9.5 4.1-1.6 7-5.2 7-9.5V6l-7-3Z"></path>
+      <path d="m9 11.8 2 2 4-4"></path>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <path d="M20 11a8 8 0 1 0-2.3 5.7"></path>
+      <path d="M20 4v7h-7"></path>
+    </symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4"></circle>
+      <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5 8.5 8.5 0 1 0 20.5 14.2Z"></path>
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24">
+      <path d="m8 10 4 4 4-4"></path>
+    </symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24">
+      <path d="M10.3 4.2 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0Z"></path>
+      <path d="M12 9v4M12 17h.01"></path>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9"></circle>
+      <path d="m8 12.2 2.6 2.6 5.4-5.4"></path>
+    </symbol>
+    <symbol id="i-arrow-down" viewBox="0 0 24 24">
+      <path d="M12 4v15M6 13l6 6 6-6"></path>
+    </symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24">
+      <path d="M12 20V5M6 11l6-6 6 6"></path>
+    </symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24">
+      <path d="M13 2 4.5 13.5H11l-1 8.5L19.5 10H13l0-8Z"></path>
+    </symbol>
+    <symbol id="i-fan" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="2.2"></circle>
+      <path d="M12 9.8c0-3.1.7-6.3 3-6.8 2.6-.6 4 3.3 2 5.6-1.3 1.5-3.6 1.2-5 1.2ZM14.2 12c3.1 0 6.3.7 6.8 3 .6 2.6-3.3 4-5.6 2-1.5-1.3-1.2-3.6-1.2-5ZM12 14.2c0 3.1-.7 6.3-3 6.8-2.6.6-4-3.3-2-5.6 1.3-1.5 3.6-1.2 5-1.2ZM9.8 12c-3.1 0-6.3-.7-6.8-3-.6-2.6 3.3-4 5.6-2 1.5 1.3 1.2 3.6 1.2 5Z"></path>
+    </symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9"></circle>
+      <path d="M12 7v5l3.2 2"></path>
+    </symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24">
+      <path d="M7 7h10v10H7z"></path>
+      <path d="M4 9h3M4 15h3M17 9h3M17 15h3M9 4v3M15 4v3M9 17v3M15 17v3"></path>
+    </symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24">
+      <path d="M3 9a15 15 0 0 1 18 0M6 12.5a10.5 10.5 0 0 1 12 0M9.2 16a5.5 5.5 0 0 1 5.6 0"></path>
+      <circle cx="12" cy="19" r=".8" fill="currentColor" stroke="none"></circle>
+    </symbol>
+    <symbol id="i-info" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9"></circle>
+      <path d="M12 11v5M12 8h.01"></path>
+    </symbol>
+  </svg>
+
+  <div class="ambient" aria-hidden="true">
+    <span class="ambient-orb ambient-orb--a"></span>
+    <span class="ambient-orb ambient-orb--b"></span>
+    <span class="ambient-grid"></span>
+  </div>
+
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="HOMEPORT NAS 状态中心首页">
+        <span class="brand-mark">
+          <svg viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M7 8.5h18M7 16h18M7 23.5h18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+            <circle cx="11" cy="8.5" r="1.7" fill="currentColor"/>
+            <circle cx="11" cy="16" r="1.7" fill="currentColor"/>
+            <circle cx="11" cy="23.5" r="1.7" fill="currentColor"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">HOMEPORT</span>
+          <span class="brand-sub">NAS 状态中心</span>
+        </span>
+      </a>
+
+      <div class="host-chip" title="当前监控主机">
+        <span class="status-dot" id="headerStatusDot" aria-hidden="true"></span>
+        <span class="host-copy">
+          <span class="host-name" id="hostName">atlas-nas</span>
+          <span class="host-meta" id="hostMeta">正在连接采集服务…</span>
+        </span>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="clock" aria-label="当前日期和时间">
+          <div class="clock-time" id="clockTime">--:--:--</div>
+          <div class="clock-meta">
+            <span class="clock-date" id="clockDate">----年--月--日</span>
+            <span class="clock-zone" id="clockZone">本地时间</span>
+          </div>
+        </div>
+        <button class="icon-btn refresh-btn" id="refreshBtn" type="button" title="立即刷新" aria-label="立即刷新">
+          <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          <span class="refresh-copy">刷新</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
+          <svg class="icon theme-icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon theme-icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="mode-banner" id="modeBanner" hidden>
+      <div class="mode-banner-copy">
+        <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+        <span id="modeBannerText">未连接到采集服务，当前显示演示数据。</span>
+      </div>
+      <button class="text-btn" id="retryBtn" type="button">重试连接</button>
+    </div>
+
+    <main>
+      <section class="hero" aria-labelledby="heroTitle">
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="eyebrow-line"></span>
+            系统总览 · 运行状态
+          </div>
+          <h1 id="heroTitle">正在读取系统状态<span class="title-dot">.</span></h1>
+          <p class="hero-sub" id="heroSubtitle">已连续运行 — · 最近同步 —</p>
+          <div class="hero-badges" id="heroBadges">
+            <span class="pill pill--neutral" id="heroStatusPill">连接中</span>
+            <span class="pill pill--ghost" id="heroSourcePill">数据源</span>
+          </div>
+        </div>
+
+        <div class="hero-kpis" aria-label="关键指标">
+          <article class="kpi">
+            <div class="kpi-head">
+              <span class="kpi-label">CPU 负载</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg>
+            </div>
+            <div class="kpi-value"><span id="kpiCpu">—</span><small>%</small></div>
+            <div class="mini-track"><span id="kpiCpuBar" style="width:0%"></span></div>
+            <div class="kpi-sub" id="kpiCpuSub">—</div>
+          </article>
+          <article class="kpi">
+            <div class="kpi-head">
+              <span class="kpi-label">内存占用</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-memory"></use></svg>
+            </div>
+            <div class="kpi-value"><span id="kpiMem">—</span><small>%</small></div>
+            <div class="mini-track"><span id="kpiMemBar" class="is-blue" style="width:0%"></span></div>
+            <div class="kpi-sub" id="kpiMemSub">—</div>
+          </article>
+          <article class="kpi">
+            <div class="kpi-head">
+              <span class="kpi-label">ZFS 命中率</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-database"></use></svg>
+            </div>
+            <div class="kpi-value"><span id="kpiArc">—</span><small>%</small></div>
+            <div class="mini-track"><span id="kpiArcBar" class="is-violet" style="width:0%"></span></div>
+            <div class="kpi-sub" id="kpiArcSub">—</div>
+          </article>
+          <article class="kpi">
+            <div class="kpi-head">
+              <span class="kpi-label">最高温度</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-thermo"></use></svg>
+            </div>
+            <div class="kpi-value"><span id="kpiTemp">—</span><small>°C</small></div>
+            <div class="mini-track"><span id="kpiTempBar" class="is-amber" style="width:0%"></span></div>
+            <div class="kpi-sub" id="kpiTempSub">—</div>
+          </article>
+        </div>
+      </section>
+
+      <section class="alerts" id="alertPanel" aria-live="polite" aria-label="告警与检查结果">
+        <div class="alert-loading">
+          <span class="skeleton skeleton-line"></span>
+        </div>
+      </section>
+
+      <div class="dashboard">
+        <article class="card card--performance" aria-labelledby="perfTitle">
+          <header class="card-head">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></span>
+              <div>
+                <h2 id="perfTitle">处理器与内存</h2>
+                <p>负载 · 功耗 · 5 分钟趋势</p>
+              </div>
+            </div>
+            <span class="state-pill" id="perfState">采样中</span>
+          </header>
+
+          <div class="perf-body">
+            <div class="gauges">
+              <div class="gauge-block">
+                <div class="gauge">
+                  <svg viewBox="0 0 120 120" role="img" aria-label="CPU 使用率">
+                    <circle class="gauge-track" cx="60" cy="60" r="50"></circle>
+                    <circle class="gauge-arc gauge-arc--cpu" id="cpuGaugeArc" cx="60" cy="60" r="50"></circle>
+                  </svg>
+                  <div class="gauge-center">
+                    <strong><span id="cpuUsage">—</span><small>%</small></strong>
+                    <span>CPU</span>
+                  </div>
+                </div>
+                <p class="gauge-caption" id="cpuGaugeSub">—</p>
+              </div>
+              <div class="gauge-block">
+                <div class="gauge">
+                  <svg viewBox="0 0 120 120" role="img" aria-label="内存使用率">
+                    <circle class="gauge-track" cx="60" cy="60" r="50"></circle>
+                    <circle class="gauge-arc gauge-arc--mem" id="memGaugeArc" cx="60" cy="60" r="50"></circle>
+                  </svg>
+                  <div class="gauge-center">
+                    <strong><span id="memUsage">—</span><small>%</small></strong>
+                    <span>内存</span>
+                  </div>
+                </div>
+                <p class="gauge-caption" id="memGaugeSub">—</p>
+              </div>
+            </div>
+
+            <div class="perf-facts">
+              <div class="fact">
+                <span class="fact-label">负载均值</span>
+                <strong id="loadAvg">—</strong>
+              </div>
+              <div class="fact">
+                <span class="fact-label">运行频率</span>
+                <strong id="cpuFreq">—</strong>
+              </div>
+              <div class="fact">
+                <span class="fact-label">进程数</span>
+                <strong id="processCount">—</strong>
+              </div>
+              <div class="fact">
+                <span class="fact-label">交换空间</span>
+                <strong id="swapUse">—</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="power-section">
+            <div class="section-line"><span>实时功耗</span><span class="muted">不含整机总功耗</span></div>
+            <div class="power-grid">
+              <div class="power-item"><span>CPU 封装</span><strong id="cpuPower">—</strong></div>
+              <div class="power-item"><span>显卡</span><strong id="gpuPower">—</strong></div>
+              <div class="power-item"><span>显卡占用</span><strong id="gpuUsage">—</strong></div>
+              <div class="power-item"><span>编解码</span><strong id="gpuCodec">—</strong></div>
+            </div>
+          </div>
+
+          <div class="core-section">
+            <div class="section-line">
+              <span>逻辑核心负载</span>
+              <span class="muted" id="coreMeta">—</span>
+            </div>
+            <div class="core-grid" id="coreGrid" aria-label="各逻辑核心使用率"></div>
+          </div>
+
+          <div class="chart-section">
+            <div class="section-line">
+              <span>近 5 分钟趋势</span>
+              <div class="legend">
+                <span class="legend-item"><i class="legend-dot legend-dot--cpu"></i>CPU</span>
+                <span class="legend-item"><i class="legend-dot legend-dot--mem"></i>内存</span>
+              </div>
+            </div>
+            <div class="chart chart--perf" id="perfChart"></div>
+          </div>
+        </article>
+
+        <article class="card card--config" aria-labelledby="configTitle">
+          <header class="card-head">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-server"></use></svg></span>
+              <div>
+                <h2 id="configTitle">机器配置</h2>
+                <p>硬件、供电与系统环境</p>
+              </div>
+            </div>
+          </header>
+          <div class="config-list" id="configList">
+            <div class="skeleton skeleton-row"></div>
+            <div class="skeleton skeleton-row"></div>
+            <div class="skeleton skeleton-row"></div>
+          </div>
+          <div class="voltage-section" id="voltageSection" hidden>
+            <div class="section-line"><span>主板电压</span><span class="muted" id="voltageMeta">—</span></div>
+            <div class="voltage-grid" id="voltageRows"></div>
+          </div>
+
+          <div class="config-foot">
+            <span class="status-dot is-small" aria-hidden="true"></span>
+            <span id="configFoot">等待采集器信息</span>
+          </div>
+        </article>
+
+        <article class="card card--zfs" aria-labelledby="zfsTitle">
+          <header class="card-head">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-database"></use></svg></span>
+              <div>
+                <h2 id="zfsTitle">ZFS 存储池</h2>
+                <p>容量 · 健康 · ARC 缓存</p>
+              </div>
+            </div>
+            <div class="pool-tabs" id="poolTabs" role="tablist" aria-label="存储池"></div>
+          </header>
+
+          <div class="zfs-overview">
+            <div class="pool-main">
+              <div class="pool-headline">
+                <div>
+                  <span class="overline">存储池</span>
+                  <div class="pool-name-row">
+                    <strong id="poolName">—</strong>
+                    <span class="health-badge" id="poolHealthBadge">—</span>
+                  </div>
+                </div>
+                <div class="pool-capacity">
+                  <strong id="poolCapacity">—</strong>
+                  <span>已使用</span>
+                </div>
+              </div>
+              <div class="capacity-track" aria-label="存储池容量使用率">
+                <span class="capacity-fill" id="poolBarUsed" style="width:0%"></span>
+                <span class="capacity-marker" id="poolBarMarker" style="left:0%"></span>
+              </div>
+              <div class="capacity-legend">
+                <span><i class="legend-dot legend-dot--used"></i>已分配 <strong id="poolAlloc">—</strong></span>
+                <span><i class="legend-dot legend-dot--free"></i>可用 <strong id="poolFree">—</strong></span>
+                <span class="capacity-total">总计 <strong id="poolSize">—</strong></span>
+              </div>
+              <div class="pool-meta">
+                <div><span>碎片率</span><strong id="poolFrag">—</strong></div>
+                <div><span>去重比</span><strong id="poolDedup">—</strong></div>
+                <div class="pool-meta-wide"><span>最近校验</span><strong id="scrubStatus">—</strong></div>
+              </div>
+              <p class="inline-note" id="poolErrors"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>—</span></p>
+            </div>
+
+            <div class="arc-panel">
+              <div class="arc-gauge-wrap">
+                <div class="gauge gauge--sm">
+                  <svg viewBox="0 0 120 120" role="img" aria-label="ZFS ARC 缓存命中率">
+                    <circle class="gauge-track" cx="60" cy="60" r="50"></circle>
+                    <circle class="gauge-arc gauge-arc--arc" id="arcGaugeArc" cx="60" cy="60" r="50"></circle>
+                  </svg>
+                  <div class="gauge-center">
+                    <strong><span id="arcHit">—</span><small>%</small></strong>
+                    <span>ARC 命中</span>
+                  </div>
+                </div>
+              </div>
+              <div class="arc-facts">
+                <div><span>缓存已用</span><strong id="arcSize">—</strong></div>
+                <div><span>缓存上限</span><strong id="arcMax">—</strong></div>
+                <div><span>数据命中</span><strong id="arcDataHit">—</strong></div>
+                <div><span>元数据命中</span><strong id="arcMetaHit">—</strong></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="dataset-section">
+            <div class="section-line">
+              <span>数据集占用</span>
+              <span class="muted">按已用空间排序</span>
+            </div>
+            <div class="dataset-table" id="datasetRows">
+              <div class="skeleton skeleton-row"></div>
+              <div class="skeleton skeleton-row"></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="card card--thermal" aria-labelledby="thermalTitle">
+          <header class="card-head">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-thermo"></use></svg></span>
+              <div>
+                <h2 id="thermalTitle">温度与散热</h2>
+                <p>传感器实时读数</p>
+              </div>
+            </div>
+            <span class="state-pill" id="thermalBadge">—</span>
+          </header>
+
+          <div class="thermal-hero">
+            <div>
+              <span class="overline">当前最高</span>
+              <div class="thermal-value"><span id="thermalMax">—</span><small>°C</small></div>
+              <p id="thermalHint">等待传感器数据</p>
+            </div>
+            <div class="thermal-wave" aria-hidden="true">
+              <svg viewBox="0 0 140 60" preserveAspectRatio="none">
+                <path d="M0 45 C14 45 16 30 30 30 S46 38 60 38 74 18 88 18 102 26 116 26 132 12 140 12"></path>
+              </svg>
+            </div>
+          </div>
+
+          <div class="sensor-list" id="sensorRows">
+            <div class="skeleton skeleton-row"></div>
+            <div class="skeleton skeleton-row"></div>
+          </div>
+
+          <div class="fan-section">
+            <div class="section-line"><span>风扇</span><span class="muted" id="fanCount">—</span></div>
+            <div class="fan-list" id="fanRows"></div>
+          </div>
+
+          <div class="ups-strip" id="upsStrip" hidden>
+            <span class="ups-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></span>
+            <div class="ups-copy">
+              <span id="upsModel">UPS</span>
+              <strong id="upsStatus">—</strong>
+            </div>
+            <div class="ups-stats">
+              <span id="upsLoad">—</span>
+              <span id="upsRuntime">—</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="card card--disks" aria-labelledby="diskTitle">
+          <header class="card-head card-head--wrap">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-drive"></use></svg></span>
+              <div>
+                <h2 id="diskTitle">硬盘健康</h2>
+                <p>关键指标与历史记录 · 点按硬盘查看详情</p>
+              </div>
+            </div>
+            <div class="summary-pills" id="smartSummary">
+              <span class="pill pill--ghost">检测中</span>
+            </div>
+          </header>
+
+          <div class="smart-banner" id="smartBanner" hidden></div>
+
+          <div class="disk-table" role="table" aria-label="硬盘 SMART 状态">
+            <div class="disk-head" role="row">
+              <span role="columnheader">设备 / 型号</span>
+              <span role="columnheader">角色</span>
+              <span role="columnheader">温度</span>
+              <span role="columnheader">通电时间</span>
+              <span role="columnheader">SMART</span>
+              <span aria-hidden="true"></span>
+            </div>
+            <div id="diskList">
+              <div class="skeleton skeleton-row"></div>
+              <div class="skeleton skeleton-row"></div>
+              <div class="skeleton skeleton-row"></div>
+            </div>
+          </div>
+
+          <p class="table-note">
+            <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+            仅 05/C5/C6、NVMe 0E、备用空间和寿命等关键指标参与告警；CRC 与错误日志在详情中作为历史记录展示。SMART 需要 root 运行 <code>smartctl</code>。
+          </p>
+        </article>
+
+        <article class="card card--side" aria-labelledby="sideTitle">
+          <header class="card-head">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-network"></use></svg></span>
+              <div>
+                <h2 id="sideTitle">网络与服务</h2>
+                <p>网络 · 阵列 · 服务与容器</p>
+              </div>
+            </div>
+            <span class="state-pill" id="networkState">—</span>
+          </header>
+
+          <div class="network-block">
+            <div class="network-top">
+              <div class="net-stat">
+                <span class="net-dir net-dir--down"><svg class="icon" aria-hidden="true"><use href="#i-arrow-down"></use></svg>下行</span>
+                <strong id="netDown">—</strong>
+              </div>
+              <div class="net-stat">
+                <span class="net-dir net-dir--up"><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>上行</span>
+                <strong id="netUp">—</strong>
+              </div>
+            </div>
+            <div class="chart chart--net" id="netChart"></div>
+            <div class="net-meta">
+              <div><span>接口</span><strong id="netIface">—</strong></div>
+              <div><span>地址</span><strong id="netIp">—</strong></div>
+              <div><span>链路</span><strong id="netSpeed">—</strong></div>
+            </div>
+            <div class="optical-row" id="opticalRow" hidden>
+              <span class="optical-label">光模块</span>
+              <strong id="opticalTemp">—</strong>
+              <span id="opticalTx">TX —</span>
+              <span id="opticalRx">RX —</span>
+            </div>
+          </div>
+
+          <div class="md-section" id="mdSection" hidden>
+            <div class="section-line"><span>系统盘阵列</span><span class="muted" id="mdMeta">—</span></div>
+            <div class="md-list" id="mdList"></div>
+          </div>
+
+          <div class="service-section">
+            <div class="section-line">
+              <span>系统服务</span>
+              <span class="muted" id="serviceMeta">—</span>
+            </div>
+            <div class="service-list" id="serviceList">
+              <div class="skeleton skeleton-row"></div>
+              <div class="skeleton skeleton-row"></div>
+            </div>
+          </div>
+
+          <div class="docker-section" id="dockerSection" hidden>
+            <div class="section-line"><span>Docker 容器</span><span class="muted" id="dockerMeta">—</span></div>
+            <div class="docker-list" id="dockerList"></div>
+          </div>
+
+          <div class="side-note">
+            <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
+            <span id="sideNote">数据每 5 秒自动刷新</span>
+          </div>
+        </article>
+      </div>
+
+      <footer class="site-footer">
+        <div>
+          <span class="footer-brand">HOMEPORT</span>
+          <span class="footer-copy">NAS 状态中心 · v1.2.5</span>
+        </div>
+        <div class="footer-meta">
+          <span id="footerSource">演示数据</span>
+          <span class="footer-sep">/</span>
+          <span id="lastUpdated">最后同步 —</span>
+          <span class="footer-sep">/</span>
+          <span id="collectorMeta">—</span>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="assets/demo-data.js?v=1.2.5"></script>
+  <script src="assets/app.js?v=1.2.5"></script>
+</body>
+</html>

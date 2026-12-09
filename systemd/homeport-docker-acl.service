@@ -1,0 +1,16 @@
+[Unit]
+Description=Grant HOMEPORT Docker proxy access to the Docker socket
+Documentation=file:/opt/nas-monitor/README.md
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+# The proxy user is intentionally NOT a member of the docker group.
+# Give it only the socket ACL it needs, then run the proxy as that user.
+ExecStartPre=/usr/bin/test -S /run/docker.sock
+ExecStart=/usr/bin/setfacl -m u:homeport-docker:rw /run/docker.sock
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target docker.service

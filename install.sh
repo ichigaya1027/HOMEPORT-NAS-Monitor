@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Install HOMEPORT NAS Monitor on Debian 12/13 as a systemd service.
+# Run from the project directory: sudo ./install.sh
+set -euo pipefail
+
+if [[ ${EUID} -ne 0 ]]; then
+  echo "请用 root 运行：sudo ./install.sh" >&2
+  exit 1
+fi
+
+SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TARGET_DIR="${NAS_MONITOR_DIR:-/opt/nas-monitor}"
+MONITOR_USER="${NAS_MONITOR_USER:-homeport}"
+DOCKER_PROXY_USER="${NAS_MONITOR_DOCKER_USER:-homeport-docker}"
+DOCKER_PROXY_ENABLED="${INSTALL_DOCKER_PROXY:-1}"
+NVME_SMART_ENABLED="${INSTALL_NVME_SMART:-0}"
+
+if [[ "${DOCKER_PROXY_USER}" == "${MONITOR_USER}" ]]; then
+  echo "Docker 代理账户不能与监控账户相同，否则代理隔离失效。" >&2
+  exit 1
+fi
+
+# 拒绝会破坏 sed 模板、systemd 单元或 cp 语义的目标路径。
+if [[ "${TARGET_DIR}" != /* || "${TARGET_DIR}" == "/" ]]; then
+  echo "NAS_MONITOR_DIR 必须是绝对路径，且不能是 /" >&2
+  exit 1
+fi
+if [[ "${TARGET_DIR}" == *"&"* || "${TARGET_DIR}" == *"|"* || "${TARGET_DIR}" == *"\\"* || "${TARGET_DIR}" == *[[:space:]]* ]]; then
+  echo "NAS_MONITOR_DIR 不能包含 &、|、反斜杠或空白字符：${TARGET_DIR}" >&2
+  exit 1
+fi
+# 去掉末尾的 /，避免 /opt/nas-monitor 与 /opt/nas-monitor/ 被当成不同目录。
+while [[ "${TARGET_DIR}" == */ ]]; do
+  TARGET_DIR="${TARGET_DIR%/}"
+done
+# 允许用户把目标目录放在源码目录之外；禁止目标目录嵌套在源码目录内，
+# 否则 cp -a 可能把目标目录自身再复制进去。
+if [[ "${TARGET_DIR}" != "${SOURCE_DIR}" && "${TARGET_DIR}/" == "${SOURCE_DIR}/"* ]]; then
+  echo "NAS_MONITOR_DIR 不能位于源码目录内部：${TARGET_DIR}" >&2
+  exit 1
+fi
+
+if [[ "${INSTALL_DEPS:-0}" == "1" ]]; then
+  echo "==> 安装依赖（Debian）"
+  apt-get update
+  apt-get install -y python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
+fi
+
+if [[ "${DOCKER_PROXY_ENABLED}" != "0" && -S /var/run/docker.sock ]] && ! command -v setfacl >/dev/null 2>&1; then
+  echo "检测到 Docker，但缺少 setfacl。请先安装 acl：" >&2
+  echo "  sudo apt install -y acl" >&2
+  echo "或使用：sudo env INSTALL_DEPS=1 ./install.sh" >&2
+  exit 1
+fi
+
+echo "==> 创建不可登录监控账户 ${MONITOR_USER}"
+if ! getent group "${MONITOR_USER}" >/dev/null 2>&1; then
+  groupadd --system "${MONITOR_USER}"
+fi
+if ! getent passwd "${MONITOR_USER}" >/dev/null 2>&1; then
+  useradd --system --gid "${MONITOR_USER}" --no-create-home \
+    --home-dir /nonexistent --shell /usr/sbin/nologin \
+    --comment "HOMEPORT NAS Monitor" "${MONITOR_USER}"
+fi
+usermod --shell /usr/sbin/nologin "${MONITOR_USER}"
+passwd -l "${MONITOR_USER}" >/dev/null 2>&1 || true
+# 只加入读取 GPU 设备所需的低权限组；绝不加入 docker 组。
+for group in video render; do
+  if getent group "${group}" >/dev/null 2>&1; then
+    usermod -aG "${group}" "${MONITOR_USER}"
+  fi
+done
+
+echo "==> 创建不可登录 Docker 代理账户 ${DOCKER_PROXY_USER}"
+if ! getent group "${DOCKER_PROXY_USER}" >/dev/null 2>&1; then
+  groupadd --system "${DOCKER_PROXY_USER}"
+fi
+if ! getent passwd "${DOCKER_PROXY_USER}" >/dev/null 2>&1; then
+  useradd --system --gid "${DOCKER_PROXY_USER}" --no-create-home \
+    --home-dir /nonexistent --shell /usr/sbin/nologin \
+    --comment "HOMEPORT Docker read-only proxy" "${DOCKER_PROXY_USER}"
+fi
+usermod --shell /usr/sbin/nologin "${DOCKER_PROXY_USER}"
+passwd -l "${DOCKER_PROXY_USER}" >/dev/null 2>&1 || true
+# 不加入 docker 组：该组等价于 root。代理只通过 Docker socket 的 ACL 访问。
+for account in "${MONITOR_USER}" "${DOCKER_PROXY_USER}"; do
+  if id -nG "${account}" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+    echo "==> 从 ${account} 移除 docker 组（Docker 组等价于 root）"
+    gpasswd -d "${account}" docker >/dev/null 2>&1 || true
+  fi
+done
+
+echo "==> 安装文件到 ${TARGET_DIR}"
+install -d "${TARGET_DIR}"
+if [[ "${SOURCE_DIR}" != "${TARGET_DIR}" ]]; then
+  cp -a "${SOURCE_DIR}/index.html" "${SOURCE_DIR}/manifest.webmanifest" \
+    "${SOURCE_DIR}/assets" "${SOURCE_DIR}/server" "${SOURCE_DIR}/systemd" \
+    "${SOURCE_DIR}/README.md" "${SOURCE_DIR}/docs" "${SOURCE_DIR}/examples" \
+    "${SOURCE_DIR}/install.sh" "${TARGET_DIR}/"
+fi
+chown -R root:root "${TARGET_DIR}"
+chmod -R u=rwX,go=rX "${TARGET_DIR}"
+
+echo "==> 安装 systemd 服务"
+sed "s|/opt/nas-monitor|${TARGET_DIR}|g" \
+  "${SOURCE_DIR}/systemd/nas-monitor.service" > /etc/systemd/system/nas-monitor.service
+sed -e "s|/opt/nas-monitor|${TARGET_DIR}|g" \
+    -e "s|homeport-docker|${DOCKER_PROXY_USER}|g" \
+    "${SOURCE_DIR}/systemd/homeport-docker-acl.service" > /etc/systemd/system/homeport-docker-acl.service
+sed -e "s|/opt/nas-monitor|${TARGET_DIR}|g" \
+    -e "s|homeport-docker|${DOCKER_PROXY_USER}|g" \
+    "${SOURCE_DIR}/systemd/homeport-docker-proxy.service" > /etc/systemd/system/homeport-docker-proxy.service
+
+NVME_DROPIN_DIR="/etc/systemd/system/nas-monitor.service.d"
+NVME_DROPIN="${NVME_DROPIN_DIR}/10-nvme-smart.conf"
+if [[ "${NVME_SMART_ENABLED}" == "1" ]]; then
+  echo "==> 保留 CAP_SYS_ADMIN：启用 NVMe SMART 支持"
+  install -d "${NVME_DROPIN_DIR}"
+  cat > "${NVME_DROPIN}" <<'DROPIN'
+[Service]
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+AmbientCapabilities=CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+DROPIN
+else
+  echo "==> 默认不授予 CAP_SYS_ADMIN（无 NVMe SMART）"
+  rm -f "${NVME_DROPIN}"
+  rmdir "${NVME_DROPIN_DIR}" 2>/dev/null || true
+fi
+systemctl daemon-reload
+
+DOCKER_ACL_OK=0
+if [[ "${DOCKER_PROXY_ENABLED}" == "0" ]]; then
+  echo "==> INSTALL_DOCKER_PROXY=0，不启用 Docker 代理"
+  systemctl disable --now homeport-docker-proxy.service homeport-docker-acl.service >/dev/null 2>&1 || true
+elif [[ -S /var/run/docker.sock ]]; then
+  echo "==> 检测到 Docker，启动只读容器列表代理"
+  systemctl enable homeport-docker-acl.service homeport-docker-proxy.service
+  systemctl restart homeport-docker-acl.service || echo "警告：homeport-docker-acl 启动失败" >&2
+  systemctl restart homeport-docker-proxy.service || echo "警告：homeport-docker-proxy 启动失败" >&2
+  systemctl --no-pager --full status homeport-docker-acl.service homeport-docker-proxy.service | sed -n '1,24p' || true
+  DOCKER_ACL_OK=0
+  if systemctl is-active --quiet homeport-docker-acl.service && getfacl -cp /run/docker.sock 2>/dev/null | grep -q "user:${DOCKER_PROXY_USER}:rw"; then
+    DOCKER_ACL_OK=1
+  else
+    echo "警告：Docker socket 的 ${DOCKER_PROXY_USER} ACL 未生效，Docker 区块会显示不可用。" >&2
+    echo "      可查看：journalctl -u homeport-docker-acl -n 50 --no-pager" >&2
+  fi
+  if ! systemctl is-active --quiet homeport-docker-proxy.service; then
+    echo "警告：homeport-docker-proxy 未 active，Docker 区块会显示不可用。" >&2
+  fi
+else
+  echo "==> 未检测到 Docker socket，跳过 Docker 代理"
+  systemctl disable --now homeport-docker-proxy.service homeport-docker-acl.service >/dev/null 2>&1 || true
+  DOCKER_ACL_OK=0
+fi
+
+systemctl enable nas-monitor.service
+systemctl restart nas-monitor.service
+
+sleep 1
+systemctl --no-pager --full status nas-monitor.service | sed -n '1,14p'
+IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+echo
+echo "监控账户：$(id "${MONITOR_USER}")"
+echo "Docker 代理账户：$(id "${DOCKER_PROXY_USER}")"
+echo "NVMe SMART 能力：$([[ "${NVME_SMART_ENABLED}" == "1" ]] && echo 已启用（CAP_SYS_ADMIN） || echo 未启用)"
+if [[ -S /var/run/docker.sock && "${DOCKER_PROXY_ENABLED}" != "0" ]]; then
+  if [[ "${DOCKER_ACL_OK:-0}" == "1" ]]; then
+    echo "Docker socket ACL：$(getfacl -cp /var/run/docker.sock 2>/dev/null | tr '\n' ' ' || true)"
+  else
+    echo "Docker socket ACL：未生效（请检查 homeport-docker-acl 日志）" >&2
+  fi
+fi
+echo "完成。打开： http://${IP_ADDR:-<NAS-IP>}:8090/"
+echo "查看日志： journalctl -u nas-monitor -f"

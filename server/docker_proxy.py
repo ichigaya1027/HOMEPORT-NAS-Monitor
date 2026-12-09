@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""
+HOMEPORT Docker read-only proxy
+================================
+The monitor runs as an unprivileged account and deliberately does not join the
+`docker` group (which is effectively root-equivalent). This tiny localhost-only
+proxy is the only component that reads /var/run/docker.sock, and it exposes only:
+
+    GET /containers/json?all=1   -> minimal container list
+    GET /health
+
+No start/stop/exec/logs or arbitrary Docker API paths are forwarded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+VERSION = "1.2.5"
+DOCKER_SOCKET = "/var/run/docker.sock"
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 5.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    server_version = "HOMEPORT-DockerProxy/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        print("%s - %s" % (self.address_string(), fmt % args), flush=True)
+
+    def _json(self, status: int, payload) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._json(200, {"status": "ok", "version": VERSION})
+            return
+        if parsed.path != "/containers/json":
+            self._json(404, {"error": "only GET /containers/json?all=1 is allowed"})
+            return
+        query = parse_qs(parsed.query)
+        if query.get("all", ["1"])[0] not in ("1", "true"):
+            self._json(400, {"error": "all=1 is required"})
+            return
+        try:
+            connection = UnixHTTPConnection(DOCKER_SOCKET, timeout=5)
+            connection.request("GET", "/containers/json?all=1")
+            response = connection.getresponse()
+            raw = response.read(2 * 1024 * 1024)
+            connection.close()
+            if response.status != 200:
+                self._json(502, {"error": "docker API returned HTTP " + str(response.status)})
+                return
+            data = json.loads(raw)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            self._json(503, {"error": "docker socket unavailable: " + str(exc)})
+            return
+
+        minimal = []
+        if isinstance(data, list):
+            for item in data:
+                names = item.get("Names") or []
+                minimal.append({
+                    "Names": names,
+                    "State": item.get("State"),
+                    "Status": item.get("Status"),
+                    "Image": item.get("Image"),
+                })
+        self._json(200, minimal)
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="HOMEPORT read-only Docker proxy")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=2377)
+    args = parser.parse_args()
+    server = ThreadingHTTPServer((args.host, args.port), ProxyHandler)
+    server.daemon_threads = True
+    print("HOMEPORT Docker proxy %s on %s:%d" % (VERSION, args.host, args.port), flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

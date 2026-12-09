@@ -1,0 +1,46 @@
+[Unit]
+Description=HOMEPORT Docker read-only proxy
+After=network.target docker.service homeport-docker-acl.service
+Wants=network.target homeport-docker-acl.service
+
+[Service]
+Type=simple
+# Not root and not in the docker group: the socket ACL is scoped to this user.
+User=homeport-docker
+Group=homeport-docker
+WorkingDirectory=/opt/nas-monitor
+ExecStart=/usr/bin/python3 /opt/nas-monitor/server/docker_proxy.py --host 127.0.0.1 --port 2377
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+
+# 仅暴露容器列表，不转发任意 Docker API
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+SystemCallArchitectures=native
+IPAddressAllow=127.0.0.1/32
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

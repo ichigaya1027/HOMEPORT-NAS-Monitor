@@ -1,0 +1,2401 @@
+#!/usr/bin/env python3
+"""
+HOMEPORT NAS Monitor
+====================
+A zero-dependency, read-only NAS status collector and web server.
+
+It collects:
+  * CPU / memory / load / uptime
+  * hwmon temperatures, fans, NVIDIA or AMD GPU data
+  * ZFS pool capacity, health, scrub state, datasets and ARC statistics
+  * per-disk SMART health (smartctl -j), including failing attributes
+  * system services and optional APC UPS data
+  * a rolling 2-minute history for the web charts
+
+The HTTP API returns JSON at /api/status. Static files are served from the
+project root. No endpoint writes to the host.
+
+Usage:
+    sudo python3 server/nas_monitor.py --host 0.0.0.0 --port 8090
+
+Only the Python standard library is required. `smartctl`, `zpool`, `zfs`,
+`lsblk`, `nvidia-smi`, `ip`, `dmidecode`, `systemctl` and `apcaccess` are used
+when present; missing tools degrade the corresponding section gracefully.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import mimetypes
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+ASSETS_DIR = BASE_DIR / "assets"
+VERSION = "1.2.5"
+DEFAULT_INTERVAL = 5
+DEFAULT_SMART_INTERVAL = 30
+COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+
+DEFAULT_SERVICES = [
+    ("SMB", "smbd"),
+    ("NFS", "nfs-server"),
+    ("Docker", "docker"),
+    ("Plex", "plexmediaserver"),
+    ("Tailscale", "tailscaled"),
+]
+
+CPU_HWMON_NAMES = {"k10temp", "coretemp", "zenpower", "cpu_thermal", "soc_thermal", "cpu"}
+GPU_HWMON_NAMES = {"amdgpu", "nouveau", "nvidia", "i915", "xe", "radeon"}
+DIMM_HWMON_NAMES = {"jc42", "spd5118"}
+SMART_KEY_ATTRS = {1, 5, 9, 10, 12, 160, 184, 187, 188, 190, 194, 196, 197, 198, 199, 231, 232, 233, 241}
+# 只有这些“坏道 / 坏块”属性会参与健康告警。
+SMART_CRITICAL_ATTRS = {5, 160, 184, 187, 197, 198}
+# CRC 和重分配事件属于历史记录，只展示，不参与告警。
+SMART_HISTORY_ATTRS = {196, 199}
+SMART_ATTR_NAMES = {
+    1: "读取错误率",
+    5: "重分配扇区",
+    9: "通电时间",
+    10: "主轴重试次数",
+    12: "通电次数",
+    160: "不可纠正错误",
+    184: "端到端错误",
+    187: "已报告不可纠正错误",
+    188: "命令超时",
+    190: "气流温度",
+    194: "温度",
+    196: "重分配事件",
+    197: "待映射扇区",
+    198: "离线不可纠正",
+    199: "接口 CRC 错误",
+    231: "SSD 剩余寿命",
+    232: "可用备用空间",
+    233: "介质磨损指示",
+    241: "累计写入量",
+}
+SMART_HISTORY_NOTES = {
+    196: "历史重分配事件，不等同于当前坏道数",
+    199: "SATA 链路历史 CRC 错误，通常与线材或背板有关",
+}
+NVME_ATTR_CODES = {
+    "critical_warning": "01",
+    "temperature": "02",
+    "available_spare": "03",
+    "available_spare_threshold": "04",
+    "percentage_used": "05",
+    "media_errors": "0E",
+    "num_err_log_entries": "0F",
+}
+NVME_CRITICAL_LABELS = {
+    0: "可用备用空间低于阈值",
+    1: "温度超过阈值",
+    2: "可靠性下降",
+    3: "进入只读模式",
+    4: "易失内存备份失败",
+    5: "持久内存区域只读",
+}
+
+
+# ---------------------------------------------------------------------------
+# small utilities
+# ---------------------------------------------------------------------------
+
+
+def command_path(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def run(args: list[str], timeout: float = 4.0) -> tuple[int, str, str]:
+    """Run a fixed argument list without a shell. Never raises."""
+    try:
+        proc = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            env=COMMAND_ENV,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError) as exc:
+        return 127, "", str(exc)
+
+
+def read_text(path: str | Path) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def read_int(path: str | Path) -> int | None:
+    text = read_text(path)
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return None
+
+
+def as_int(value, default=None):
+    try:
+        if value is None or value == "":
+            return default
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def as_float(value, default=None):
+    try:
+        if value is None or value == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def smart_raw_int(value):
+    """SMART raw.value is usually an int, occasionally a string like '8 (0 0)'."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        match = re.match(r"\s*(-?\d+)", value)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def smart_code(attr_id) -> str | None:
+    """Format a SMART item id as two-digit uppercase hex (197 -> C5, 0E stays 0E)."""
+    if isinstance(attr_id, str) and attr_id in NVME_ATTR_CODES:
+        return NVME_ATTR_CODES[attr_id]
+    try:
+        numeric = int(attr_id)
+    except (TypeError, ValueError):
+        return None
+    return f"{numeric:02X}"
+
+
+def iso_now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def safe_percent(value, total) -> float:
+    try:
+        total_value = float(total)
+        if total_value <= 0:
+            return 0.0
+        return max(0.0, min(100.0, float(value) / total_value * 100.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def rate(hits, misses) -> float | None:
+    try:
+        total = int(hits) + int(misses)
+        if total <= 0:
+            return None
+        return round(int(hits) / total * 100.0, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# CPU, memory, uptime
+# ---------------------------------------------------------------------------
+
+
+class CpuTracker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._previous = None
+
+    @staticmethod
+    def _read() -> tuple[tuple[int, ...], dict[str, tuple[int, ...]]]:
+        text = read_text("/proc/stat")
+        total = None
+        cores: dict[str, tuple[int, ...]] = {}
+        for line in text.splitlines():
+            if not line.startswith("cpu"):
+                continue
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            values = tuple(as_int(item, 0) or 0 for item in parts[1:9])
+            if parts[0] == "cpu":
+                total = values
+            elif parts[0][3:].isdigit():
+                cores[parts[0]] = values
+        return total or tuple(), cores
+
+    def sample(self) -> dict:
+        with self._lock:
+            if self._previous is None:
+                self._read()
+                time.sleep(0.2)
+                current = self._read()
+                self._previous = current
+            else:
+                current = self._read()
+                if self._previous[0] and sum(current[0]) <= sum(self._previous[0]):
+                    time.sleep(0.15)
+                    current = self._read()
+
+            previous = self._previous
+            self._previous = current
+            overall = self._delta(previous[0], current[0])
+            cores = []
+            for name in sorted(current[1], key=lambda item: int(item[3:]) if item[3:].isdigit() else 0):
+                if name in previous[1]:
+                    cores.append(self._delta(previous[1][name], current[1][name]))
+            return {
+                "usage": round(overall["usage"], 1),
+                "user": round(overall["user"], 1),
+                "system": round(overall["system"], 1),
+                "iowait": round(overall["iowait"], 1),
+                "perCore": [round(item["usage"], 1) for item in cores],
+            }
+
+    @staticmethod
+    def _delta(before, after) -> dict:
+        if not before or not after:
+            return {"usage": 0.0, "user": 0.0, "system": 0.0, "iowait": 0.0}
+        values_before = list(before) + [0] * max(0, 8 - len(before))
+        values_after = list(after) + [0] * max(0, 8 - len(after))
+        deltas = [max(0, values_after[i] - values_before[i]) for i in range(8)]
+        total = sum(deltas)
+        if total <= 0:
+            return {"usage": 0.0, "user": 0.0, "system": 0.0, "iowait": 0.0}
+        idle = deltas[3] + deltas[4]
+        user = deltas[0] + deltas[1]
+        system = deltas[2] + deltas[5] + deltas[6]
+        return {
+            "usage": max(0.0, min(100.0, (total - idle) / total * 100.0)),
+            "user": user / total * 100.0,
+            "system": system / total * 100.0,
+            "iowait": deltas[4] / total * 100.0,
+        }
+
+
+class RaplTracker:
+    """Compute Intel RAPL package power from the cumulative energy counter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._previous = None
+        self._path = self._find_path()
+        self._max_range = read_int(self._path.parent / "max_energy_range_uj") if self._path else None
+
+    @staticmethod
+    def _find_path() -> Path | None:
+        candidates = sorted(Path("/sys/class/powercap").glob("intel-rapl:[0-9]*/energy_uj"))
+        for path in candidates:
+            name = read_text(path.parent / "name").lower()
+            if "package" in name or ":0" in path.parent.name:
+                return path
+        return candidates[0] if candidates else None
+
+    def sample(self) -> float | None:
+        if not self._path:
+            return None
+        value = read_int(self._path)
+        if value is None:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            watts = None
+            if self._previous is not None:
+                previous_value, previous_time = self._previous
+                delta = value - previous_value
+                if delta < 0 and self._max_range:
+                    delta += self._max_range
+                elapsed = max(0.05, now - previous_time)
+                if delta >= 0:
+                    watts = delta / 1_000_000.0 / elapsed
+            self._previous = (value, now)
+        return round(watts, 1) if watts is not None else None
+
+
+def collect_cpu(tracker: CpuTracker) -> dict:
+    info_text = read_text("/proc/cpuinfo")
+    model = ""
+    mhz_values = []
+    core_keys = set()
+    physical_id = None
+    for line in info_text.splitlines():
+        if ":" not in line:
+            continue
+        key, value = [part.strip() for part in line.split(":", 1)]
+        if key == "model name" and not model:
+            model = value
+        elif key in ("Hardware", "Processor") and not model:
+            model = value
+        elif key == "cpu MHz":
+            mhz_values.append(as_float(value))
+        elif key == "physical id":
+            physical_id = value
+        elif key == "core id":
+            core_keys.add((physical_id, value))
+
+    threads = os.cpu_count() or len(mhz_values) or 1
+    cores = len(core_keys) if core_keys else threads
+
+    frequencies = []
+    for path in sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_cur_freq")):
+        value = read_int(path)
+        if value:
+            frequencies.append(value / 1_000_000.0)
+    current_ghz = round(sum(frequencies) / len(frequencies), 2) if frequencies else None
+
+    max_freq = read_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    max_ghz = round(max_freq / 1_000_000.0, 2) if max_freq else (round(max(mhz_values) / 1000.0, 2) if mhz_values else None)
+
+    try:
+        load = list(os.getloadavg())
+    except OSError:
+        load = []
+
+    try:
+        processes = len([name for name in os.listdir("/proc") if name.isdigit()])
+    except OSError:
+        processes = None
+
+    sample = tracker.sample()
+    cpu = {
+        "model": model or platform.processor() or "Unknown CPU",
+        "cores": cores,
+        "threads": threads,
+        "baseGhz": None,
+        "maxGhz": max_ghz,
+        "currentGhz": current_ghz,
+        "usage": sample["usage"],
+        "user": sample["user"],
+        "system": sample["system"],
+        "iowait": sample["iowait"],
+        "load": [round(value, 2) for value in load[:3]],
+        "temperature": None,
+        "perCore": sample["perCore"],
+        "processes": processes,
+    }
+    return cpu
+
+
+def collect_memory() -> dict:
+    values: dict[str, int] = {}
+    for line in read_text("/proc/meminfo").splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if parts:
+            values[key] = (as_int(parts[0], 0) or 0) * 1024
+
+    total = values.get("MemTotal", 0)
+    available = values.get("MemAvailable")
+    if available is None:
+        available = values.get("MemFree", 0) + values.get("Buffers", 0) + values.get("Cached", 0)
+    used = max(0, total - available)
+    cached = values.get("Cached", 0) + values.get("SReclaimable", 0)
+    return {
+        "totalBytes": total,
+        "usedBytes": used,
+        "availableBytes": available,
+        "cachedBytes": cached,
+        "buffersBytes": values.get("Buffers", 0),
+        "swapTotalBytes": values.get("SwapTotal", 0),
+        "swapUsedBytes": max(0, values.get("SwapTotal", 0) - values.get("SwapFree", 0)),
+        "arcBytes": None,
+        "percent": round(safe_percent(used, total), 1),
+        "type": "",
+        "modules": None,
+    }
+
+
+def collect_uptime() -> tuple[int, str]:
+    value = as_float(read_text("/proc/uptime").split()[0] if read_text("/proc/uptime") else None)
+    if value is None:
+        return 0, iso_now()
+    boot = datetime.fromtimestamp(time.time() - value).astimezone().isoformat(timespec="seconds")
+    return int(value), boot
+
+
+def collect_memory_hardware(memory: dict) -> None:
+    dmidecode = command_path("dmidecode")
+    if not dmidecode:
+        return
+    code, output, _ = run([dmidecode, "-t", "memory"], timeout=4)
+    if code != 0 or not output:
+        return
+    count = 0
+    memory_type = ""
+    speed = ""
+    ecc = False
+    for block in re.split(r"\n\s*\n", output):
+        if "Memory Device" not in block:
+            continue
+        size_match = re.search(r"^\s*Size:\s*(.+)$", block, re.MULTILINE)
+        if not size_match or "No Module Installed" in size_match.group(1) or "Unknown" in size_match.group(1):
+            continue
+        count += 1
+        type_match = re.search(r"^\s*Type:\s*(.+)$", block, re.MULTILINE)
+        if type_match and not memory_type:
+            memory_type = type_match.group(1).strip()
+        speed_match = re.search(r"^\s*(?:Configured Memory Speed|Speed):\s*(\d+)", block, re.MULTILINE)
+        if speed_match and not speed:
+            speed = speed_match.group(1)
+        ecc_match = re.search(r"Error Correction Type:\s*(.+)", block)
+        if ecc_match and ecc_match.group(1).strip().lower() not in ("none", "unknown", ""):
+            ecc = True
+    if count:
+        memory["modules"] = count
+        label = memory_type or "内存"
+        if ecc and "ECC" not in label.upper():
+            label += " ECC"
+        if speed:
+            label += " " + speed
+        memory["type"] = label
+
+
+# ---------------------------------------------------------------------------
+# ZFS
+# ---------------------------------------------------------------------------
+
+
+def collect_arc() -> dict:
+    text = read_text("/proc/spl/kstat/zfs/arcstats")
+    stats: dict[str, int] = {}
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 3:
+            value = as_int(parts[2])
+            if value is not None:
+                stats[parts[0]] = value
+    if not stats:
+        return {
+            "available": False,
+            "hitRate": None,
+            "dataHitRate": None,
+            "metadataHitRate": None,
+            "sizeBytes": None,
+            "maxBytes": None,
+            "targetBytes": None,
+            "hits": None,
+            "misses": None,
+            "mruBytes": None,
+            "mfuBytes": None,
+        }
+
+    data_hits = (stats.get("demand_data_hits", 0) + stats.get("prefetch_data_hits", 0))
+    data_misses = (stats.get("demand_data_misses", 0) + stats.get("prefetch_data_misses", 0))
+    meta_hits = (stats.get("demand_metadata_hits", 0) + stats.get("prefetch_metadata_hits", 0))
+    meta_misses = (stats.get("demand_metadata_misses", 0) + stats.get("prefetch_metadata_misses", 0))
+    return {
+        "available": True,
+        "hitRate": rate(stats.get("hits", 0), stats.get("misses", 0)),
+        "dataHitRate": rate(data_hits, data_misses),
+        "metadataHitRate": rate(meta_hits, meta_misses),
+        "sizeBytes": stats.get("size"),
+        "maxBytes": stats.get("c_max") or stats.get("c"),
+        "targetBytes": stats.get("c"),
+        "hits": stats.get("hits"),
+        "misses": stats.get("misses"),
+        "mruBytes": stats.get("mru_size"),
+        "mfuBytes": stats.get("mfu_size"),
+    }
+
+
+def collect_pools_fast() -> list[dict]:
+    zpool = command_path("zpool")
+    if not zpool:
+        return []
+    code, output, _ = run(
+        [zpool, "list", "-Hp", "-o", "name,size,alloc,free,health,capacity,fragmentation,dedupratio"],
+        timeout=4,
+    )
+    if code != 0:
+        return []
+    pools = []
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 8:
+            parts = line.split()
+        if len(parts) < 8:
+            continue
+        name = parts[0]
+        size = as_int(parts[1])
+        alloc = as_int(parts[2])
+        free = as_int(parts[3])
+        health = parts[4]
+        capacity = as_float(str(parts[5]).rstrip("%"))
+        fragmentation = as_float(str(parts[6]).rstrip("%"))
+        dedup = as_float(str(parts[7]).rstrip("xX"))
+        pools.append({
+            "name": name,
+            "health": health,
+            "sizeBytes": size,
+            "allocBytes": alloc,
+            "freeBytes": free,
+            "capacity": round(capacity, 1) if capacity is not None else round(safe_percent(alloc, size), 1),
+            "fragmentation": round(fragmentation, 0) if fragmentation is not None else None,
+            "dedupRatio": dedup,
+            "errors": "No known data errors" if health == "ONLINE" else "",
+            "scan": None,
+            "datasets": [],
+        })
+    return pools
+
+
+def normalize_device(path: str) -> str:
+    name = path.rstrip("/").split("/")[-1]
+    if name.startswith("nvme"):
+        return re.sub(r"p\d+$", "", name)
+    return re.sub(r"\d+$", "", name)
+
+
+def parse_scan_date(text: str) -> str | None:
+    match = re.search(r"\bon\s+(.+?)\s*$", text)
+    if not match:
+        return None
+    date_text = re.sub(r"\s+", " ", match.group(1)).strip().rstrip(".")
+    formats = ("%a %b %d %H:%M:%S %Y", "%a %b %d %H:%M:%S %Z %Y", "%Y-%m-%d %H:%M:%S")
+    for fmt in formats:
+        try:
+            return datetime.strptime(date_text, fmt).astimezone().isoformat(timespec="seconds")
+        except ValueError:
+            continue
+    return None
+
+
+def parse_zpool_status(output: str, pool_name: str) -> tuple[dict | None, str, dict[str, dict]]:
+    scan = None
+    errors = ""
+    members: dict[str, dict] = {}
+    section = "data"
+    lines = output.splitlines()
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+
+        if stripped.startswith("scan:"):
+            scan_text = stripped[5:].strip()
+            cursor = index + 1
+            while cursor < len(lines):
+                next_line = lines[cursor].strip()
+                if not next_line:
+                    break
+                if re.match(r"^(config:|errors:|status:|action:|see:|pool:|state:)", next_line):
+                    break
+                scan_text += " " + next_line
+                cursor += 1
+            scan_type = "resilver" if scan_text.lower().startswith("resilver") else "scrub"
+            progress_match = re.search(r"([\d.]+)%\s+done", scan_text)
+            error_match = re.search(r"(?:with|,)\s+(\d+)\s+errors", scan_text)
+            scan = {
+                "type": scan_type,
+                "state": "IN_PROGRESS" if "in progress" in scan_text.lower() else "FINISHED",
+                "progress": as_float(progress_match.group(1)) if progress_match else (100 if "in progress" not in scan_text.lower() else None),
+                "errors": as_int(error_match.group(1), 0) if error_match else None,
+                "endedAt": parse_scan_date(scan_text) if "in progress" not in scan_text.lower() else None,
+                "raw": scan_text,
+            }
+
+        if stripped.startswith("errors:"):
+            errors = stripped[7:].strip()
+            if not errors:
+                extra = []
+                cursor = index + 1
+                while cursor < len(lines):
+                    next_line = lines[cursor].strip()
+                    if not next_line or re.match(r"^(config:|status:|action:|see:|pool:|state:)", next_line):
+                        break
+                    extra.append(next_line)
+                    cursor += 1
+                errors = " ".join(extra)
+        if stripped in ("logs", "cache", "spares", "special", "dedup"):
+            section = stripped
+
+        match = re.match(
+            r"^(/dev/\S+)\s+(ONLINE|DEGRADED|FAULTED|OFFLINE|UNAVAIL|REMOVED)\s+",
+            stripped,
+        )
+        if match:
+            device_path = match.group(1)
+            try:
+                device_path = os.path.realpath(device_path)
+            except OSError:
+                pass
+            device = normalize_device(device_path)
+            role = {
+                "data": "存储池成员",
+                "logs": "SLOG · 写日志",
+                "cache": "L2ARC · 读缓存",
+                "spares": "热备盘",
+                "special": "Special VDEV",
+                "dedup": "Dedup VDEV",
+            }.get(section, "存储池成员")
+            members[device] = {"pool": pool_name, "role": role}
+
+    return scan, errors, members
+
+
+def collect_datasets(pool_name: str) -> list[dict]:
+    zfs = command_path("zfs")
+    if not zfs:
+        return []
+    code, output, _ = run(
+        [zfs, "list", "-Hp", "-o", "name,used,avail,refer,mountpoint,compression", "-r", pool_name],
+        timeout=7,
+    )
+    if code != 0:
+        return []
+    datasets = []
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        datasets.append({
+            "name": parts[0],
+            "usedBytes": as_int(parts[1]),
+            "availBytes": as_int(parts[2]),
+            "referBytes": as_int(parts[3]),
+            "mountpoint": parts[4],
+            "compression": parts[5],
+        })
+        if len(datasets) >= 300:
+            break
+    return datasets
+
+
+def enrich_pools(pools: list[dict]) -> tuple[list[dict], dict[str, dict]]:
+    zpool = command_path("zpool")
+    members: dict[str, dict] = {}
+    if not zpool:
+        return pools, members
+    for pool in pools:
+        code, output, _ = run([zpool, "status", "-P", pool["name"]], timeout=6)
+        if code != 0:
+            continue
+        scan, errors, pool_members = parse_zpool_status(output, pool["name"])
+        if scan:
+            pool["scan"] = scan
+        if errors:
+            pool["errors"] = errors
+        elif pool.get("health") == "ONLINE":
+            pool["errors"] = "No known data errors"
+        pool["datasets"] = collect_datasets(pool["name"])
+        members.update(pool_members)
+    return pools, members
+
+
+# ---------------------------------------------------------------------------
+# hwmon / GPU / network
+# ---------------------------------------------------------------------------
+
+
+def pretty_sensor_label(kind: str, hwmon_name: str, label: str, index: int) -> str:
+    if kind == "cpu":
+        return "CPU 封装" if re.search(r"package|tctl|tdie", label, re.I) else "CPU 温度"
+    if kind == "gpu":
+        return "显卡核心"
+    if kind == "dimm":
+        return "内存 " + str(index) if index else "内存温度"
+    if kind == "nvme":
+        return "NVMe " + str(index) if index else "NVMe 温度"
+    if kind == "hdd":
+        return "硬盘温度"
+    if kind == "board":
+        return "主板"
+    return label or hwmon_name or "传感器"
+
+
+def normalize_voltage_label(label: str) -> str | None:
+    """Return a stable Chinese-friendly label for the key motherboard rails."""
+    text = (label or "").strip()
+    compact = text.lower().replace(" ", "")
+    if not compact:
+        return None
+    if "vcore" in compact or "corevoltage" in compact:
+        return "Vcore"
+    if re.search(r"(^|[^0-9.])12(?:\.0)?v", compact):
+        return "+12V"
+    if re.search(r"(^|[^0-9.])5(?:\.0)?v", compact):
+        return "+5V"
+    if "3.3v" in compact or "3v3" in compact:
+        return "+3.3V"
+    return None
+
+
+def collect_hwmon() -> tuple[list[dict], list[dict], list[dict], dict]:
+    sensors: list[dict] = []
+    fans: list[dict] = []
+    voltages: list[dict] = []
+    by_kind: dict[str, list[float]] = {}
+    nvme_index = 0
+    dimm_index = 0
+    voltage_labels: set[str] = set()
+
+    try:
+        hwmon_paths = sorted(Path("/sys/class/hwmon").glob("hwmon*"))
+    except OSError:
+        hwmon_paths = []
+    for hwmon in hwmon_paths:
+        name = read_text(hwmon / "name").lower()
+        if not name:
+            continue
+        if name in CPU_HWMON_NAMES:
+            kind = "cpu"
+        elif name in GPU_HWMON_NAMES:
+            kind = "gpu"
+        elif name in DIMM_HWMON_NAMES or name.startswith("jc42"):
+            kind = "dimm"
+            dimm_index += 1
+        elif name.startswith("nvme"):
+            kind = "nvme"
+            nvme_index += 1
+        elif name in ("drivetemp", "hdd"):
+            kind = "hdd"
+        else:
+            kind = "board"
+
+        candidates = []
+        for input_path in sorted(hwmon.glob("temp*_input")):
+            match = re.match(r"temp(\d+)_input", input_path.name)
+            if not match:
+                continue
+            raw = read_int(input_path)
+            if raw is None or raw <= 0 or raw > 200_000:
+                continue
+            number = match.group(1)
+            label = read_text(hwmon / ("temp" + number + "_label")) or ""
+            maximum = read_int(hwmon / ("temp" + number + "_max"))
+            candidates.append({
+                "value": raw / 1000.0,
+                "label": label,
+                "max": maximum / 1000.0 if maximum else None,
+            })
+        if candidates:
+            if kind == "cpu":
+                preferred = next((item for item in candidates if re.search(r"package|tctl|tdie", item["label"], re.I)), None)
+                chosen = preferred or max(candidates, key=lambda item: item["value"])
+            elif kind == "gpu":
+                preferred = next((item for item in candidates if re.search(r"edge|gpu", item["label"], re.I)), None)
+                chosen = preferred or max(candidates, key=lambda item: item["value"])
+            elif kind == "nvme":
+                preferred = next((item for item in candidates if re.search(r"composite", item["label"], re.I)), None)
+                chosen = preferred or max(candidates, key=lambda item: item["value"])
+            else:
+                chosen = max(candidates, key=lambda item: item["value"])
+
+            default_max = {"cpu": 90, "gpu": 90, "dimm": 85, "nvme": 80, "hdd": 60, "board": 80}.get(kind, 100)
+            value = round(chosen["value"], 1)
+            sensors.append({
+                "label": pretty_sensor_label(kind, name, chosen["label"], dimm_index if kind == "dimm" else nvme_index if kind == "nvme" else 0),
+                "value": value,
+                "kind": kind,
+                "max": round(chosen["max"], 1) if chosen["max"] else default_max,
+                "source": name,
+            })
+            by_kind.setdefault(kind, []).append(value)
+
+        # Super I/O voltage rails. Labels are supplied by the board driver
+        # (nct6775, it87, asus_wmi_sensors, ...).
+        for input_path in sorted(hwmon.glob("in*_input")):
+            match = re.match(r"in(\d+)_input", input_path.name)
+            if not match:
+                continue
+            raw = read_int(input_path)
+            if raw is None or raw <= 0 or raw > 30_000:
+                continue
+            number = match.group(1)
+            label = normalize_voltage_label(read_text(hwmon / ("in" + number + "_label")))
+            if not label or label in voltage_labels:
+                continue
+            minimum = read_int(hwmon / ("in" + number + "_min"))
+            maximum = read_int(hwmon / ("in" + number + "_max"))
+            voltage_labels.add(label)
+            nominal = {"+12V": 12.0, "+5V": 5.0, "+3.3V": 3.3, "Vcore": None}.get(label)
+            voltages.append({
+                "label": label,
+                "value": round(raw / 1000.0, 2),
+                "min": round(minimum / 1000.0, 2) if minimum else None,
+                "max": round(maximum / 1000.0, 2) if maximum else None,
+                "nominal": nominal,
+                "source": name,
+            })
+
+        for fan_path in sorted(hwmon.glob("fan*_input")):
+            rpm = read_int(fan_path)
+            if rpm and rpm > 0:
+                match = re.match(r"fan(\d+)_input", fan_path.name)
+                label = read_text(hwmon / ("fan" + (match.group(1) if match else "1") + "_label")) or "风扇"
+                fans.append({"label": label, "rpm": rpm, "source": name})
+            if len(fans) >= 8:
+                break
+
+    priority = {"cpu": 0, "gpu": 1, "dimm": 2, "nvme": 4, "board": 5}
+    sensors.sort(key=lambda item: (priority.get(item["kind"], 9), item["label"]))
+    fans = fans[:8]
+    voltages.sort(key=lambda item: {"+12V": 0, "+5V": 1, "+3.3V": 2, "Vcore": 3}.get(item["label"], 9))
+    return sensors[:12], fans[:8], voltages[:6], by_kind
+
+
+def collect_gpu() -> dict | None:
+    """Prefer nvidia-smi, then AMD/Intel DRM sysfs. Supports discrete cards."""
+    nvidia_smi = command_path("nvidia-smi")
+    if nvidia_smi:
+        queries = [
+            "name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw,driver_version,utilization.encoder,utilization.decoder",
+            "name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw,driver_version",
+        ]
+        for query in queries:
+            code, output, _ = run(
+                [nvidia_smi, "--query-gpu=" + query, "--format=csv,noheader,nounits"],
+                timeout=4,
+            )
+            if code != 0 or not output.strip():
+                continue
+            parts = [part.strip() for part in output.splitlines()[0].split(",")]
+            if len(parts) >= 7:
+                return {
+                    "name": parts[0] or "NVIDIA 显卡",
+                    "vendor": "NVIDIA",
+                    "discrete": True,
+                    "driver": parts[6] or None,
+                    "temperature": as_int(parts[1]),
+                    "usage": as_int(parts[2]),
+                    "memoryUsedBytes": int(as_float(parts[3]) * 1024 * 1024) if as_float(parts[3]) is not None else None,
+                    "memoryTotalBytes": int(as_float(parts[4]) * 1024 * 1024) if as_float(parts[4]) is not None else None,
+                    "powerWatts": round(as_float(parts[5]), 1) if as_float(parts[5]) is not None else None,
+                    "encoderUsage": as_int(parts[7]) if len(parts) >= 9 else None,
+                    "decoderUsage": as_int(parts[8]) if len(parts) >= 9 else None,
+                }
+
+    try:
+        drm_cards = sorted(Path("/sys/class/drm").glob("card[0-9]*"))
+    except OSError:
+        drm_cards = []
+
+    candidates = []
+    for card in drm_cards:
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        device = card / "device"
+        vendor_id = read_text(device / "vendor").lower()
+        if vendor_id not in ("0x1002", "0x8086", "0x10de"):
+            continue
+        driver = ""
+        try:
+            driver = os.path.basename(os.readlink(device / "driver"))
+        except OSError:
+            driver = ""
+
+        temperature = None
+        temps = []
+        for temp_path in sorted(device.glob("hwmon/hwmon*/temp*_input")):
+            raw = read_int(temp_path)
+            if raw and 0 < raw < 200_000:
+                temps.append(raw / 1000.0)
+        if temps:
+            temperature = round(max(temps), 1)
+
+        power_watts = None
+        for power_name in ("power1_average", "power1_input"):
+            for power_path in sorted(device.glob("hwmon/hwmon*/" + power_name)):
+                raw = read_int(power_path)
+                if raw and raw > 0:
+                    power_watts = round(raw / 1_000_000.0, 1)
+                    break
+            if power_watts is not None:
+                break
+
+        usage = read_int(device / "gpu_busy_percent")
+        used = read_int(device / "mem_info_vram_used")
+        total = read_int(device / "mem_info_vram_total")
+        if total is None:
+            total = read_int(device / "lmem_total_bytes")
+        if used is None:
+            used = read_int(device / "lmem_used_bytes")
+
+        product_name = read_text(device / "product_name")
+        if not product_name:
+            product_name = read_text(card / "product_name")
+        if vendor_id == "0x1002":
+            vendor = "AMD"
+            fallback_name = "AMD Radeon 独立显卡"
+            is_discrete = total is not None and total >= 1_500_000_000
+            score = 3 + (1 if total and total > 0 else 0)
+        elif vendor_id == "0x8086":
+            vendor = "Intel"
+            is_discrete = driver in ("xe", "i915") and (total is not None and total > 512 * 1024 * 1024)
+            if driver == "xe" or is_discrete:
+                fallback_name = "Intel Arc 独立显卡"
+                score = 4 + (1 if total and total > 0 else 0)
+            else:
+                fallback_name = "Intel 核显"
+                score = 1
+        else:
+            vendor = "NVIDIA"
+            fallback_name = "NVIDIA 显卡"
+            is_discrete = True
+            score = 2 + (1 if total and total > 0 else 0)
+
+        candidates.append({
+            "name": product_name or fallback_name,
+            "vendor": vendor,
+            "discrete": is_discrete,
+            "driver": driver or None,
+            "temperature": temperature,
+            "usage": usage,
+            "memoryUsedBytes": used,
+            "memoryTotalBytes": total,
+            "powerWatts": power_watts,
+            "encoderUsage": None,
+            "decoderUsage": None,
+            "_score": score,
+        })
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item.pop("_score"), reverse=True)
+    return candidates[0]
+
+
+def default_interface() -> str | None:
+    for line in read_text("/proc/net/route").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "00000000":
+            try:
+                flags = int(parts[3], 16)
+            except ValueError:
+                flags = 0
+            if flags & 0x2:
+                return parts[0]
+    interfaces = []
+    try:
+        net_paths = sorted(Path("/sys/class/net").iterdir())
+    except OSError:
+        net_paths = []
+    for path in net_paths:
+        name = path.name
+        if name == "lo" or re.match(r"^(docker|veth|br-|virbr|tun|tap|wg|ztr)", name):
+            continue
+        if read_text(path / "operstate") == "up":
+            interfaces.append(name)
+    return interfaces[0] if interfaces else None
+
+
+class NetworkTracker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._previous = None
+        self._optical_cache: tuple[float, dict | None] = (0.0, None)
+
+    def _optical(self, iface: str) -> dict | None:
+        now = time.monotonic()
+        if now - self._optical_cache[0] < 30:
+            return self._optical_cache[1]
+        ethtool = command_path("ethtool")
+        result = None
+        if ethtool:
+            code, output, _ = run([ethtool, "-m", iface], timeout=4)
+            if code != 0:
+                slaves = read_text(Path("/sys/class/net") / iface / "bonding" / "slaves").split()
+                for slave in slaves[:4]:
+                    code, output, _ = run([ethtool, "-m", slave], timeout=4)
+                    if code == 0 and output:
+                        break
+            if code == 0 and output:
+                def number(pattern):
+                    match = re.search(pattern, output, re.I)
+                    return as_float(match.group(1)) if match else None
+                result = {
+                    "temperature": number(r"Temperature\s*:\s*(-?[\d.]+)\s*C"),
+                    "voltage": number(r"Voltage\s*:\s*([\d.]+)\s*V"),
+                    "txPowerDbm": number(r"(?:TX|Tx|Laser output)\s*(?:power)?\s*:\s*(-?[\d.]+)\s*dBm"),
+                    "rxPowerDbm": number(r"(?:RX|Rx)\s*(?:power)?\s*:\s*(-?[\d.]+)\s*dBm"),
+                    "vendor": (re.search(r"Vendor name\s*:\s*(.+)", output, re.I) or [None, None])[1],
+                    "partNumber": (re.search(r"Vendor PN\s*:\s*(.+)", output, re.I) or [None, None])[1],
+                }
+                result = {key: (value.strip() if isinstance(value, str) else value) for key, value in result.items()}
+                if not any(result.get(key) is not None for key in ("temperature", "voltage", "txPowerDbm", "rxPowerDbm")):
+                    result = None
+        self._optical_cache = (now, result)
+        return result
+
+    def sample(self) -> dict:
+        iface = default_interface()
+        if not iface:
+            return {
+                "iface": None,
+                "ip": None,
+                "speedMbps": None,
+                "rxBps": 0,
+                "txBps": 0,
+                "operstate": "down",
+            }
+        base = Path("/sys/class/net") / iface
+        rx = read_int(base / "statistics" / "rx_bytes") or 0
+        tx = read_int(base / "statistics" / "tx_bytes") or 0
+        now = time.monotonic()
+        with self._lock:
+            rx_bps = tx_bps = 0.0
+            if self._previous and self._previous[0] == iface:
+                elapsed = max(0.05, now - self._previous[3])
+                rx_bps = max(0.0, (rx - self._previous[1]) / elapsed)
+                tx_bps = max(0.0, (tx - self._previous[2]) / elapsed)
+            self._previous = (iface, rx, tx, now)
+
+        ip_address = None
+        ip_tool = command_path("ip")
+        if ip_tool:
+            code, output, _ = run([ip_tool, "-j", "addr", "show", "dev", iface], timeout=3)
+            if code == 0:
+                try:
+                    data = json.loads(output)
+                    for item in data:
+                        for address in item.get("addr_info", []):
+                            if address.get("family") == "inet" and address.get("local"):
+                                ip_address = address["local"]
+                                break
+                        if ip_address:
+                            break
+                except (ValueError, TypeError):
+                    pass
+        if not ip_address:
+            try:
+                ip_address = socket.gethostbyname(socket.gethostname())
+            except OSError:
+                ip_address = None
+
+        speed = read_int(base / "speed")
+        return {
+            "iface": iface,
+            "ip": ip_address,
+            "speedMbps": speed if speed and speed > 0 else None,
+            "rxBps": round(rx_bps, 0),
+            "txBps": round(tx_bps, 0),
+            "operstate": read_text(base / "operstate") or "unknown",
+            "optical": self._optical(iface),
+        }
+
+
+# ---------------------------------------------------------------------------
+# disks and SMART
+# ---------------------------------------------------------------------------
+
+
+def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | None = None) -> list[dict]:
+    lsblk = command_path("lsblk")
+    if not lsblk:
+        return []
+    code, output, _ = run(
+        [lsblk, "-J", "-b", "-o", "NAME,MODEL,SERIAL,SIZE,TYPE,ROTA,TRAN"],
+        timeout=5,
+    )
+    if code != 0 or not output:
+        return []
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return []
+
+    disks = []
+    for item in payload.get("blockdevices", []):
+        if item.get("type") != "disk":
+            continue
+        name = item.get("name") or ""
+        if not name or name.startswith(("loop", "zram", "ram", "sr")):
+            continue
+        size = as_int(item.get("size"))
+        rota = item.get("rota")
+        rotational = rota in (True, 1, "1", "true")
+        if name.startswith("nvme"):
+            disk_type = "NVMe"
+        elif rotational:
+            disk_type = "HDD"
+        else:
+            disk_type = "SSD"
+        member = pool_members.get(name, {})
+        disks.append({
+            "id": name,
+            "device": "/dev/" + name,
+            "model": (item.get("model") or "").strip() or "Unknown",
+            "serial": (item.get("serial") or "").strip(),
+            "firmware": "",
+            "interface": (item.get("tran") or disk_type).upper(),
+            "type": disk_type,
+            "sizeBytes": size,
+            "temperature": None,
+            "rotationRpm": 7200 if disk_type == "HDD" else None,
+            "role": member.get("role", "未加入存储池"),
+            "pool": member.get("pool", ""),
+            "health": "UNKNOWN",
+            "smartPassed": None,
+            "smartAvailable": False,
+            "smartError": "",
+            "powerOnHours": None,
+            "lastSelfTest": None,
+            "errorCount": None,
+            "attributes": [],
+            "issues": [],
+            "history": [],
+            "sparePercent": None,
+            "spareThresholdPercent": None,
+            "spareDelta": None,
+            "wearPercent": None,
+            "wearDelta": None,
+            "criticalWarning": None,
+        })
+
+    if not disks:
+        return []
+
+    smartctl = command_path("smartctl")
+    if not smartctl:
+        for disk in disks:
+            disk["smartError"] = "smartctl 未安装"
+        return disks
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(disks))) as executor:
+        results = list(executor.map(lambda disk: read_smart(disk["device"], smartctl), disks))
+    for disk, result in zip(disks, results):
+        for key, value in result.items():
+            if value is not None and value != "":
+                disk[key] = value
+            elif key in ("smartAvailable", "smartError", "health", "attributes", "issues", "history"):
+                disk[key] = value
+
+    # Compare with the previous SMART sample. A falling spare percentage is a
+    # genuine early-warning signal, while CRC/error-log counters stay historical.
+    previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
+    for disk in disks:
+        previous = previous_map.get(disk.get("id"))
+        if not previous:
+            continue
+        spare_now = as_int(disk.get("sparePercent"))
+        spare_before = as_int(previous.get("sparePercent"))
+        if spare_now is not None and spare_before is not None:
+            disk["spareDelta"] = spare_now - spare_before
+            if spare_now - spare_before <= -5 and not any(issue.get("id") == "available_spare_drop" for issue in disk.get("issues", [])):
+                disk.setdefault("issues", []).append({
+                    "id": "available_spare_drop",
+                    "code": "03" if disk.get("type") == "NVMe" else "E8",
+                    "name": "可用备用空间下降",
+                    "raw": str(spare_now) + "%（下降 " + str(abs(spare_now - spare_before)) + "%）",
+                    "threshold": None,
+                    "severity": "warning",
+                    "message": "可用备用空间较上次下降 " + str(abs(spare_now - spare_before)) + "%",
+                })
+                if disk.get("health") == "PASSED":
+                    disk["health"] = "WARNING"
+        wear_now = as_int(disk.get("wearPercent"))
+        wear_before = as_int(previous.get("wearPercent"))
+        if wear_now is not None and wear_before is not None and wear_now != wear_before:
+            disk["wearDelta"] = wear_now - wear_before
+    return disks
+
+
+def smart_messages(payload: dict | None) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    messages = (payload.get("smartctl") or {}).get("messages") or []
+    texts = []
+    for item in messages:
+        if isinstance(item, dict) and item.get("string"):
+            texts.append(str(item["string"]))
+    return "；".join(texts[:3])
+
+
+def smart_payload_has_data(payload: dict | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    return bool(
+        payload.get("smart_status")
+        or (payload.get("ata_smart_attributes") or {}).get("table")
+        or payload.get("nvme_smart_health_information_log")
+        or payload.get("scsi_smart_health_information_log")
+    )
+
+
+def smart_error_text(message: str) -> str:
+    text = (message or "").strip()
+    lower = text.lower()
+    if "operation not permitted" in lower or "permission denied" in lower:
+        return "SMART 读取被拒绝：请检查服务能力 CAP_SYS_RAWIO / CAP_SYS_ADMIN，或设备权限。"
+    if "no such device" in lower or "not found" in lower:
+        return "SMART 读取失败：设备不存在或已被移除。"
+    if "unsupported" in lower or "not supported" in lower:
+        return "SMART 读取失败：设备或控制器不支持 SMART 透传。"
+    if text:
+        return "SMART 读取失败：" + text[:300]
+    return "未读取到 SMART 数据：可能被 USB / RAID 控制器拦截，或设备未启用 SMART。"
+
+
+def read_smart(device: str, smartctl: str) -> dict:
+    if not re.fullmatch(r"/dev/[A-Za-z0-9._-]+", device):
+        return {
+            "smartAvailable": False,
+            "smartError": "无效的设备路径",
+            "health": "UNKNOWN",
+            "smartPassed": None,
+            "issues": [],
+            "history": [],
+            "attributes": [],
+        }
+    attempts: list[str | None] = [None]
+    if device.startswith("/dev/sd"):
+        # Some USB bridges answer the default probe with JSON but no SMART
+        # payload, so retry explicit pass-through types whenever data is absent.
+        attempts.extend(["sat", "usbjmicron", "usbsunplus"])
+
+    payload = None
+    last_message = ""
+    for device_type in attempts:
+        args = [smartctl, "-a", "-j"]
+        if device_type:
+            args.extend(["-d", device_type])
+        args.append(device)
+        code, output, error = run(args, timeout=6)
+        parsed = None
+        try:
+            parsed = json.loads(output) if output.strip() else None
+        except ValueError:
+            parsed = None
+        if parsed:
+            payload = parsed
+            message = smart_messages(parsed)
+            if message:
+                last_message = message
+            if smart_payload_has_data(parsed):
+                break
+        elif error:
+            last_message = error.strip()
+
+    if not smart_payload_has_data(payload):
+        message = smart_error_text(last_message)
+        return {
+            "smartAvailable": False,
+            "smartError": message,
+            "health": "UNKNOWN",
+            "smartPassed": None,
+            "issues": [],
+            "history": [],
+            "attributes": [],
+        }
+
+    smart_status = payload.get("smart_status") or {}
+    passed = smart_status.get("passed")
+    model = payload.get("model_name") or payload.get("device", {}).get("name")
+    serial = payload.get("serial_number")
+    firmware = payload.get("firmware_version")
+    capacity = (payload.get("user_capacity") or {}).get("bytes")
+    rotation = payload.get("rotation_rate")
+
+    temperature = None
+    if isinstance(payload.get("temperature"), dict):
+        temperature = as_int(payload["temperature"].get("current"))
+    nvme_log = payload.get("nvme_smart_health_information_log") or {}
+    if temperature is None:
+        temperature = as_int(nvme_log.get("temperature"))
+    power_hours = (payload.get("power_on_time") or {}).get("hours")
+    if power_hours is None:
+        power_hours = nvme_log.get("power_on_hours")
+
+    issues: list[dict] = []
+    history: list[dict] = []
+    attributes: list[dict] = []
+    spare_percent = None
+    spare_threshold = None
+    wear_percent = None
+    critical_warning = None
+
+    def add_issue(attr_id, name: str, raw, threshold, severity: str, message: str) -> None:
+        key = (str(attr_id), name)
+        if any((str(item.get("id")), item.get("name")) == key for item in issues):
+            return
+        issues.append({
+            "id": attr_id,
+            "code": smart_code(attr_id),
+            "name": name,
+            "raw": raw,
+            "threshold": threshold,
+            "severity": severity,
+            "message": message,
+        })
+
+    def add_history(attr_id, name: str, raw, note: str = "") -> None:
+        if raw is None or raw == "":
+            return
+        if any(item.get("name") == name for item in history):
+            return
+        history.append({
+            "id": attr_id,
+            "code": smart_code(attr_id),
+            "name": name,
+            "raw": raw,
+            "note": note,
+        })
+
+    def add_attribute(attr_id, name: str, value, worst, threshold, raw, status: str, display=None) -> None:
+        attributes.append({
+            "id": attr_id,
+            "code": smart_code(attr_id),
+            "name": name,
+            "value": value,
+            "worst": worst,
+            "threshold": threshold,
+            "raw": raw,
+            "status": status,
+            "display": display,
+        })
+
+    issue_messages = {
+        5: "检测到重分配扇区（坏道）",
+        160: "检测到不可纠正错误",
+        184: "检测到端到端数据错误",
+        187: "检测到已报告不可纠正错误",
+        197: "检测到待映射扇区（疑似坏道）",
+        198: "检测到离线不可纠正扇区（坏道）",
+    }
+
+    ata_table = ((payload.get("ata_smart_attributes") or {}).get("table") or [])
+    for attr in ata_table:
+        attr_id = as_int(attr.get("id"))
+        if attr_id not in SMART_KEY_ATTRS:
+            continue
+        raw_value = (attr.get("raw") or {}).get("value")
+        raw_int = smart_raw_int(raw_value)
+        raw = raw_int if raw_int is not None else raw_value
+        value = as_int(attr.get("value"))
+        threshold = as_int(attr.get("thresh"))
+        failed = str(attr.get("when_failed") or "").strip()
+        name = SMART_ATTR_NAMES.get(attr_id, attr.get("name") or ("属性 " + str(attr_id)))
+        status = "ok"
+        display = None
+        if attr_id in (190, 194) and temperature is not None:
+            display = str(temperature) + "°C"
+
+        if attr_id in (231, 232, 233):
+            display = str(value) + "%" if value is not None else None
+            if attr_id == 232:
+                spare_percent = value
+                spare_threshold = threshold
+                if value is not None and threshold is not None and threshold > 0 and value <= threshold:
+                    status = "critical"
+                    add_issue(attr_id, name, value, threshold, "critical", "可用备用空间已低于阈值")
+                elif value is not None and threshold is not None and threshold > 0 and value <= 10:
+                    status = "warning"
+                    add_issue(attr_id, name, value, threshold, "warning", "可用备用空间偏低")
+            else:
+                if value is not None:
+                    estimated_wear = max(0, 100 - value)
+                    wear_percent = estimated_wear if wear_percent is None else max(wear_percent, estimated_wear)
+                if value is not None and value <= 10:
+                    status = "critical"
+                    add_issue(attr_id, name, value, threshold, "critical", "SSD 剩余寿命低于 10%")
+                elif value is not None and value <= 20:
+                    status = "warning"
+                    add_issue(attr_id, name, value, threshold, "warning", "SSD 剩余寿命偏低")
+            if failed and failed != "-":
+                status = "critical"
+                add_issue(attr_id, name, value if value is not None else raw, threshold, "critical", "SMART 属性已触发阈值")
+        elif attr_id in SMART_CRITICAL_ATTRS:
+            if failed and failed != "-":
+                status = "critical"
+                add_issue(attr_id, name, raw, threshold, "critical", "SMART 属性已触发阈值")
+            elif raw_int is not None and raw_int > 0:
+                status = "warning"
+                add_issue(attr_id, name, raw_int, threshold, "warning", issue_messages.get(attr_id, "关键 SMART 属性异常"))
+        elif attr_id in SMART_HISTORY_ATTRS:
+            if raw_int is not None and raw_int > 0:
+                status = "info"
+                add_history(attr_id, name, raw_int, SMART_HISTORY_NOTES.get(attr_id, "历史记录，不参与健康判定"))
+            elif failed and failed != "-":
+                add_history(attr_id, name, raw_int if raw_int is not None else raw, "SMART 阈值曾经触发（历史记录）")
+        else:
+            if failed and failed != "-":
+                add_history(attr_id, name, raw_int if raw_int is not None else raw, "SMART 阈值曾经触发（历史记录）")
+
+        add_attribute(attr_id, name, value, as_int(attr.get("worst")), threshold, raw, status, display)
+
+    if nvme_log:
+        critical_warning = as_int(nvme_log.get("critical_warning"), 0) or 0
+        available_spare = as_int(nvme_log.get("available_spare"))
+        available_threshold = as_int(nvme_log.get("available_spare_threshold"))
+        percentage_used = as_int(nvme_log.get("percentage_used"))
+        media_errors = as_int(nvme_log.get("media_errors"))
+        error_entries = as_int(nvme_log.get("num_err_log_entries"))
+        unsafe_shutdowns = as_int(nvme_log.get("unsafe_shutdowns"))
+
+        if available_spare is not None:
+            spare_percent = available_spare
+            spare_threshold = available_threshold
+        if percentage_used is not None:
+            wear_percent = percentage_used
+
+        media_status = "ok"
+        if media_errors is not None and media_errors > 0:
+            media_status = "critical"
+            add_issue("media_errors", "介质与数据完整性错误", media_errors, 0, "critical", "NVMe 0E：检测到介质或数据完整性错误，存在坏块或数据损坏风险")
+
+        spare_status = "ok"
+        if available_spare is not None and available_threshold is not None and available_spare <= available_threshold:
+            spare_status = "critical"
+            add_issue("available_spare", "可用备用空间", available_spare, available_threshold, "critical", "可用备用空间已低于阈值")
+
+        wear_status = "ok"
+        if percentage_used is not None:
+            if percentage_used >= 100:
+                wear_status = "critical"
+                add_issue("percentage_used", "寿命消耗", percentage_used, 100, "critical", "SSD 寿命已耗尽")
+            elif percentage_used >= 90:
+                wear_status = "warning"
+                add_issue("percentage_used", "寿命消耗", percentage_used, 90, "warning", "SSD 寿命消耗已超过 90%")
+
+        warning_status = "ok"
+        if critical_warning:
+            labels = []
+            for bit, label in NVME_CRITICAL_LABELS.items():
+                if critical_warning & (1 << bit):
+                    if bit == 0 and any(issue.get("id") == "available_spare" for issue in issues):
+                        continue
+                    labels.append(label)
+            if labels:
+                serious_bits = {0, 2, 3, 4, 5}
+                is_serious = any(critical_warning & (1 << bit) for bit in serious_bits)
+                warning_status = "critical" if is_serious else "warning"
+                add_issue("critical_warning", "NVMe 严重警告", critical_warning, None, warning_status, "；".join(labels))
+
+        add_attribute("media_errors", "介质与数据完整性错误", None, None, 0, media_errors, media_status)
+        add_attribute(
+            "available_spare",
+            "可用备用空间",
+            None,
+            None,
+            available_threshold,
+            available_spare,
+            spare_status,
+            (str(available_spare) + "%") if available_spare is not None else None,
+        )
+        add_attribute(
+            "percentage_used",
+            "寿命消耗",
+            None,
+            None,
+            90,
+            percentage_used,
+            wear_status,
+            (str(percentage_used) + "%") if percentage_used is not None else None,
+        )
+        add_attribute("critical_warning", "NVMe 严重警告", None, None, None, critical_warning, warning_status)
+        add_attribute("num_err_log_entries", "错误日志条目", None, None, 0, error_entries, "info" if error_entries else "ok")
+        add_attribute("unsafe_shutdowns", "异常断电次数", None, None, None, unsafe_shutdowns, "ok")
+        add_attribute("power_on_hours", "通电时间", None, None, None, power_hours, "ok")
+        add_attribute("temperature", "温度", None, None, None, temperature, "ok")
+
+        if error_entries:
+            add_history("num_err_log_entries", "错误日志条目", error_entries, "历史错误日志，不等同于当前坏块")
+        if unsafe_shutdowns:
+            add_history("unsafe_shutdowns", "异常断电次数", unsafe_shutdowns, "非关键历史记录")
+
+    smart_error_count = None
+    ata_error_log = payload.get("ata_smart_error_log") or {}
+    if ata_error_log:
+        smart_error_count = as_int((ata_error_log.get("summary") or {}).get("count"))
+    if smart_error_count is None and nvme_log:
+        smart_error_count = as_int(nvme_log.get("num_err_log_entries"))
+    if smart_error_count is not None and smart_error_count > 0:
+        error_name = "错误日志条目" if nvme_log else "ATA 错误日志"
+        add_history("num_err_log_entries" if nvme_log else "error_log", error_name, smart_error_count, "历史错误条目，不等同于当前坏块")
+
+    if passed is False:
+        add_issue("overall", "SMART 整体健康", "失败", None, "critical", "SMART 整体健康检查失败")
+
+    if passed is False:
+        health = "FAILED"
+    elif any(issue.get("severity") == "critical" for issue in issues):
+        health = "FAILED"
+    elif issues:
+        health = "WARNING"
+    elif passed is True:
+        health = "PASSED"
+    else:
+        health = "UNKNOWN"
+
+    last_test = None
+    test_log = ((payload.get("ata_smart_self_test_log") or {}).get("standard") or {}).get("table") or []
+    if test_log:
+        status_text = str((test_log[0].get("status") or {}).get("string") or "")
+        if "without error" in status_text.lower() or "completed" in status_text.lower():
+            last_test = "最近自检通过"
+        elif "fail" in status_text.lower():
+            last_test = "最近自检失败"
+        elif status_text:
+            last_test = status_text
+
+    return {
+        "model": (model or "").strip() or None,
+        "serial": (serial or "").strip() or None,
+        "firmware": (firmware or "").strip() or None,
+        "sizeBytes": as_int(capacity),
+        "temperature": temperature,
+        "rotationRpm": as_int(rotation),
+        "smartAvailable": True,
+        "smartError": "",
+        "smartPassed": passed if isinstance(passed, bool) else None,
+        "health": health,
+        "powerOnHours": as_int(power_hours),
+        "lastSelfTest": last_test,
+        "errorCount": smart_error_count,
+        "attributes": attributes,
+        "issues": issues,
+        "history": history,
+        "sparePercent": spare_percent,
+        "spareThresholdPercent": spare_threshold,
+        "wearPercent": wear_percent,
+        "criticalWarning": critical_warning,
+    }
+
+
+def collect_mdraid() -> list[dict]:
+    """Read mdadm array status without requiring mdadm or root privileges."""
+    text = read_text("/proc/mdstat")
+    if not text:
+        return []
+    lines = text.splitlines()
+    arrays = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = re.match(r"^(md\d+)\s*:\s*(active|inactive)\s+(\S+)\s+(.*)$", line)
+        if not match:
+            index += 1
+            continue
+        name, state_text, level, members_text = match.groups()
+        block_lines = []
+        cursor = index + 1
+        while cursor < len(lines) and lines[cursor].strip() and not re.match(r"^(md\d+)\s*:", lines[cursor]):
+            block_lines.append(lines[cursor].strip())
+            cursor += 1
+        block = " ".join(block_lines)
+        total = active = None
+        count_match = re.search(r"\[(\d+)/(\d+)\]", block)
+        if count_match:
+            total = as_int(count_match.group(1))
+            active = as_int(count_match.group(2))
+        state_match = re.search(r"\[([U_]+)\]", block)
+        member_state = state_match.group(1) if state_match else ""
+        sync_match = re.search(r"\[[=>.]+\]\s+(?:resync|recovery|check)\s*=\s*([\d.]+)%", block, re.I)
+        members = []
+        for token in members_text.split():
+            token = re.sub(r"\[\d+\]$", "", token)
+            if token:
+                members.append(normalize_device(token))
+        if state_text != "active" or (active is not None and active <= 0):
+            health = "FAILED"
+        elif (total is not None and active is not None and active < total) or "_" in member_state:
+            health = "DEGRADED"
+        else:
+            health = "ONLINE"
+        sync_action = read_text(Path("/sys/block") / name / "md" / "sync_action")
+        arrays.append({
+            "name": name,
+            "level": level,
+            "state": state_text,
+            "total": total,
+            "active": active,
+            "memberState": member_state,
+            "health": health,
+            "syncProgress": as_float(sync_match.group(1)) if sync_match else None,
+            "syncAction": sync_action or None,
+            "members": members,
+        })
+        index = cursor if cursor > index else index + 1
+    return arrays
+
+
+# ---------------------------------------------------------------------------
+# services, system identity, UPS
+# ---------------------------------------------------------------------------
+
+
+def configured_services() -> list[tuple[str, str]]:
+    raw = os.environ.get("NAS_MONITOR_SERVICES", "").strip()
+    if not raw:
+        return DEFAULT_SERVICES
+    pairs = []
+    for item in re.split(r"[,;]", raw):
+        if not item.strip():
+            continue
+        if "=" in item:
+            label, unit = item.split("=", 1)
+        elif ":" in item:
+            label, unit = item.split(":", 1)
+        else:
+            label = unit = item
+        if label.strip() and unit.strip():
+            pairs.append((label.strip(), unit.strip()))
+    return pairs or DEFAULT_SERVICES
+
+
+def collect_services() -> list[dict]:
+    systemctl = command_path("systemctl")
+    if not systemctl:
+        return []
+    services = []
+    for label, unit in configured_services():
+        code, output, _ = run(
+            [systemctl, "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", unit],
+            timeout=3,
+        )
+        if code != 0:
+            continue
+        values = {}
+        for line in output.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+        if values.get("LoadState") == "not-found":
+            continue
+        active = values.get("ActiveState", "unknown")
+        substate = values.get("SubState", "")
+        state = "running" if active == "active" else "paused" if active in ("activating", "reloading") else "stopped"
+        detail = {
+            "running": "运行中",
+            "exited": "已退出",
+            "dead": "已停止",
+            "failed": "启动失败",
+        }.get(substate, substate or active)
+        services.append({"name": label, "state": state, "detail": detail})
+    return services
+
+
+def collect_docker() -> dict:
+    """Read the container list through the optional read-only proxy."""
+    api = os.environ.get("NAS_MONITOR_DOCKER_API", "").strip().rstrip("/")
+    if not api:
+        return {
+            "available": False,
+            "error": "未配置 Docker 只读接口",
+            "containers": [],
+        }
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(api + "/containers/json?all=1", timeout=4) as response:
+            payload = json.loads(response.read(2 * 1024 * 1024))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        return {
+            "available": False,
+            "error": "Docker 只读接口不可用：" + str(exc),
+            "containers": [],
+        }
+    containers = []
+    if isinstance(payload, list):
+        for item in payload:
+            names = item.get("Names") or []
+            name = (names[0] if names else item.get("Name") or item.get("Id", "")[:12]).lstrip("/")
+            containers.append({
+                "name": name,
+                "state": item.get("State") or "unknown",
+                "status": item.get("Status") or "",
+                "image": item.get("Image") or "",
+            })
+    containers.sort(key=lambda item: (0 if item.get("state") == "running" else 1, item.get("name", "").lower()))
+    return {"available": True, "error": None, "containers": containers}
+
+
+def collect_system_identity() -> dict:
+    os_name = "Linux"
+    os_release = read_text("/etc/os-release")
+    for line in os_release.splitlines():
+        if line.startswith("PRETTY_NAME="):
+            os_name = line.split("=", 1)[1].strip().strip('"')
+            break
+    board = read_text("/sys/class/dmi/id/board_name") or read_text("/sys/class/dmi/id/product_name")
+    vendor = read_text("/sys/class/dmi/id/board_vendor") or read_text("/sys/class/dmi/id/sys_vendor")
+    bios_version = read_text("/sys/class/dmi/id/bios_version")
+    bios_date = read_text("/sys/class/dmi/id/bios_date")
+    bios = " · ".join(part for part in (bios_version, bios_date) if part) or None
+    zfs_version = None
+    zfs = command_path("zfs")
+    if zfs:
+        code, output, _ = run([zfs, "--version"], timeout=3)
+        if code == 0 and output.strip():
+            zfs_version = output.strip().splitlines()[0]
+    return {
+        "os": os_name,
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "board": board or None,
+        "boardVendor": vendor or None,
+        "bios": bios,
+        "zfsVersion": zfs_version,
+    }
+
+
+def collect_ups() -> dict | None:
+    apcaccess = command_path("apcaccess")
+    if not apcaccess:
+        return None
+    code, output, _ = run([apcaccess, "status"], timeout=3)
+    if code != 0 or not output:
+        return None
+    values = {}
+    for line in output.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            values[key.strip()] = value.strip()
+    status = values.get("STATUS", "")
+    return {
+        "model": values.get("MODEL") or "APC UPS",
+        "status": "online" if "ONLINE" in status.upper() else "onBattery",
+        "batteryPercent": as_float(values.get("BCHARGE")),
+        "loadPercent": as_float(values.get("LOADPCT")),
+        "runtimeMinutes": as_float(values.get("TIMELEFT")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# snapshot assembly
+# ---------------------------------------------------------------------------
+
+
+def derive_alerts(snapshot: dict) -> list[dict]:
+    alerts = []
+    storage = snapshot.get("storage", {})
+    system = snapshot.get("system", {})
+
+    for pool in storage.get("pools", []):
+        health = str(pool.get("health") or "").upper()
+        if health and health != "ONLINE":
+            health_label = {
+                "DEGRADED": "降级",
+                "FAULTED": "故障",
+                "OFFLINE": "离线",
+                "UNAVAIL": "不可用",
+                "REMOVED": "已移除",
+            }.get(health, health)
+            alerts.append({
+                "severity": "critical" if health in ("FAULTED", "UNAVAIL") else "warning",
+                "title": "存储池 " + str(pool.get("name")) + " 状态 " + health_label,
+                "detail": pool.get("errors") or "请运行 zpool status 检查设备状态。",
+                "source": "ZFS",
+            })
+        capacity = as_float(pool.get("capacity"), 0) or 0
+        if capacity >= 95:
+            alerts.append({
+                "severity": "critical",
+                "title": "存储池 " + str(pool.get("name")) + " 容量告急",
+                "detail": "已使用 " + str(pool.get("capacity")) + "%，ZFS 写入性能可能下降。",
+                "source": "ZFS",
+            })
+        elif capacity >= 85:
+            alerts.append({
+                "severity": "warning",
+                "title": "存储池 " + str(pool.get("name")) + " 容量超过 85%",
+                "detail": "已使用 " + str(pool.get("capacity")) + "%，建议清理或扩容。",
+                "source": "ZFS",
+            })
+        scan = pool.get("scan") or {}
+        scan_errors = as_int(scan.get("errors"), 0) or 0
+        if scan_errors > 0:
+            scan_label = "重建" if str(scan.get("type") or "").lower() == "resilver" else "数据校验"
+            alerts.append({
+                "severity": "critical",
+                "title": "存储池 " + str(pool.get("name")) + " " + scan_label + "发现错误",
+                "detail": "上次" + scan_label + "报告 " + str(scan_errors) + " 个错误。",
+                "source": "ZFS",
+            })
+
+    for disk in storage.get("disks", []):
+        issues = disk.get("issues") or []
+        if disk.get("health") == "FAILED":
+            issue_text = "，".join(
+                (str(issue.get("code")) + " " if issue.get("code") else "")
+                + str(issue.get("name")) + " = " + str(issue.get("raw"))
+                for issue in issues[:3]
+            )
+            detail = ("关键指标：" + issue_text + "。" if issue_text else "")
+            detail += "请立即备份数据，检查 0E、坏道等关键指标，必要时更换硬盘。"
+            alerts.append({
+                "severity": "critical",
+                "title": "硬盘 " + str(disk.get("id")) + " 出现严重 SMART 异常",
+                "detail": detail,
+                "source": "SMART",
+            })
+        elif issues:
+            alerts.append({
+                "severity": "warning",
+                "title": "硬盘 " + str(disk.get("id")) + " 出现 SMART 异常",
+                "detail": "，".join(
+                    (str(issue.get("code")) + " " if issue.get("code") else "")
+                    + str(issue.get("name")) + " = " + str(issue.get("raw"))
+                    for issue in issues[:3]
+                ),
+                "source": "SMART",
+            })
+
+    if not storage.get("pools"):
+        alerts.append({
+            "severity": "info",
+            "title": "未检测到 ZFS 存储池",
+            "detail": "请确认 zpool 可用，并且采集器有权读取 ZFS 状态。",
+            "source": "ZFS",
+        })
+    disks = storage.get("disks") or []
+    if not disks:
+        alerts.append({
+            "severity": "info",
+            "title": "未获取到硬盘 SMART 数据",
+            "detail": "请确认 lsblk 与 smartctl 已安装，并检查执行权限。",
+            "source": "SMART",
+        })
+    else:
+        unavailable = [disk for disk in disks if disk.get("smartAvailable") is False]
+        if unavailable:
+            alerts.append({
+                "severity": "info",
+                "title": "部分硬盘 SMART 数据不可用",
+                "detail": "，".join(str(disk.get("id")) for disk in unavailable[:4]) + "：请检查 smartctl 权限、USB/RAID 透传或设备是否启用 SMART。",
+                "source": "SMART",
+            })
+    sensors = snapshot.get("thermal", {}).get("sensors") or []
+    if not sensors:
+        alerts.append({
+            "severity": "info",
+            "title": "未检测到温度传感器",
+            "detail": "请加载 coretemp / k10temp / nct6775 等 hwmon 驱动。",
+            "source": "THERMAL",
+        })
+
+    cpu_temp = system.get("cpu", {}).get("temperature")
+    if cpu_temp is not None:
+        if cpu_temp >= 90:
+            alerts.append({"severity": "critical", "title": "CPU 温度过高", "detail": "当前 " + str(round(cpu_temp)) + "°C，请检查散热。", "source": "THERMAL"})
+        elif cpu_temp >= 80:
+            alerts.append({"severity": "warning", "title": "CPU 温度偏高", "detail": "当前 " + str(round(cpu_temp)) + "°C。", "source": "THERMAL"})
+
+    gpu = system.get("gpu") or {}
+    gpu_temp = as_float(gpu.get("temperature"))
+    if gpu_temp is not None:
+        if gpu_temp >= 88:
+            alerts.append({"severity": "critical", "title": "GPU 温度过高", "detail": "当前 " + str(round(gpu_temp)) + "°C，请检查散热。", "source": "THERMAL"})
+        elif gpu_temp >= 80:
+            alerts.append({"severity": "warning", "title": "GPU 温度偏高", "detail": "当前 " + str(round(gpu_temp)) + "°C。", "source": "THERMAL"})
+
+    for disk in storage.get("disks", []):
+        temp = as_float(disk.get("temperature"))
+        if temp is None:
+            continue
+        disk_type = str(disk.get("type") or "")
+        if disk_type == "HDD":
+            if temp >= 53:
+                alerts.append({"severity": "critical", "title": "硬盘 " + str(disk.get("id")) + " 温度过高", "detail": "当前 " + str(round(temp)) + "°C，请检查风道和硬盘散热。", "source": "THERMAL"})
+            elif temp >= 46:
+                alerts.append({"severity": "warning", "title": "硬盘 " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL"})
+        elif disk_type == "NVMe" and temp >= 70:
+            alerts.append({"severity": "critical" if temp >= 80 else "warning", "title": "NVMe " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL"})
+
+    for array in storage.get("mdArrays", []):
+        health = str(array.get("health") or "").upper()
+        if health and health != "ONLINE":
+            alerts.append({
+                "severity": "critical" if health == "FAILED" else "warning",
+                "title": "系统盘阵列 " + str(array.get("name")) + " " + ("故障" if health == "FAILED" else "降级"),
+                "detail": "RAID 状态 " + str(array.get("active")) + "/" + str(array.get("total")) + "，请检查 mdadm。",
+                "source": "STORAGE",
+            })
+
+    for sensor in snapshot.get("thermal", {}).get("sensors", []):
+        if sensor.get("kind") != "dimm":
+            continue
+        value = as_float(sensor.get("value"))
+        if value is None:
+            continue
+        if value >= 85:
+            alerts.append({"severity": "critical", "title": str(sensor.get("label")) + " 温度过高", "detail": "当前 " + str(round(value)) + "°C，请检查内存散热。", "source": "THERMAL"})
+        elif value >= 80:
+            alerts.append({"severity": "warning", "title": str(sensor.get("label")) + " 温度偏高", "detail": "当前 " + str(round(value)) + "°C。", "source": "THERMAL"})
+
+    for voltage in snapshot.get("thermal", {}).get("voltages", []):
+        label = str(voltage.get("label") or "")
+        value = as_float(voltage.get("value"))
+        nominal = as_float(voltage.get("nominal"))
+        if value is None or nominal is None or nominal <= 0:
+            continue
+        deviation = abs(value - nominal) / nominal
+        if deviation >= 0.10:
+            alerts.append({"severity": "critical", "title": "主板 " + label + " 电压异常", "detail": "当前 " + str(value) + " V，标称 " + str(nominal) + " V。", "source": "VOLTAGE"})
+        elif deviation >= 0.05:
+            alerts.append({"severity": "warning", "title": "主板 " + label + " 电压偏离", "detail": "当前 " + str(value) + " V，标称 " + str(nominal) + " V。", "source": "VOLTAGE"})
+
+    optical = (system.get("network") or {}).get("optical") or {}
+    optical_temp = as_float(optical.get("temperature"))
+    if optical_temp is not None:
+        if optical_temp >= 75:
+            alerts.append({"severity": "critical", "title": "光模块温度过高", "detail": "当前 " + str(round(optical_temp)) + "°C。", "source": "OPTICAL"})
+        elif optical_temp >= 65:
+            alerts.append({"severity": "warning", "title": "光模块温度偏高", "detail": "当前 " + str(round(optical_temp)) + "°C。", "source": "OPTICAL"})
+    rx_power = as_float(optical.get("rxPowerDbm"))
+    if rx_power is not None and rx_power < -18:
+        alerts.append({"severity": "critical", "title": "光模块接收光功率过低", "detail": "RX " + str(rx_power) + " dBm，请检查光纤和模块。", "source": "OPTICAL"})
+    elif rx_power is not None and rx_power < -14:
+        alerts.append({"severity": "warning", "title": "光模块接收光功率偏低", "detail": "RX " + str(rx_power) + " dBm。", "source": "OPTICAL"})
+
+    memory_percent = as_float(system.get("memory", {}).get("percent"), 0) or 0
+    if memory_percent >= 95:
+        alerts.append({"severity": "critical", "title": "内存占用超过 95%", "detail": "当前 " + str(round(memory_percent, 1)) + "%，可能出现 OOM。", "source": "MEMORY"})
+    elif memory_percent >= 90:
+        alerts.append({"severity": "warning", "title": "内存占用超过 90%", "detail": "当前 " + str(round(memory_percent, 1)) + "%。", "source": "MEMORY"})
+
+    ups = snapshot.get("power", {}).get("ups")
+    if ups and ups.get("status") != "online":
+        alerts.append({"severity": "warning", "title": "UPS 已切换到电池供电", "detail": "剩余续航 " + str(ups.get("runtimeMinutes") or "—") + " 分钟。", "source": "UPS"})
+
+    return alerts
+
+
+def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> dict:
+    sensors = [dict(item) for item in (fast.get("sensors") or [])]
+    fans = [dict(item) for item in (fast.get("fans") or [])]
+    disks = [dict(item) for item in (slow.get("disks") or [])]
+    pools = [dict(item) for item in (slow.get("pools") or fast.get("pools") or [])]
+    system = dict(fast.get("system", {}))
+    slow_system = slow.get("system") or {}
+    for key, value in slow_system.items():
+        if key == "memory":
+            continue
+        system[key] = value
+
+    cpu = dict(system.get("cpu", {}))
+    memory = dict(fast.get("system", {}).get("memory", {}))
+    slow_memory = slow_system.get("memory") or {}
+    for key in ("type", "modules"):
+        if key in slow_memory:
+            memory[key] = slow_memory[key]
+    gpu = dict(system.get("gpu") or {}) if system.get("gpu") else None
+    network = system.get("network") or fast.get("network")
+    arc = fast.get("arc", {})
+
+    cpu_temps = [item["value"] for item in sensors if item.get("kind") == "cpu" and item.get("value") is not None]
+    if cpu_temps:
+        cpu["temperature"] = round(max(cpu_temps), 1)
+    if gpu and gpu.get("temperature") is None:
+        gpu_temps = [item["value"] for item in sensors if item.get("kind") == "gpu" and item.get("value") is not None]
+        if gpu_temps:
+            gpu["temperature"] = round(max(gpu_temps), 1)
+    system["cpu"] = cpu
+    system["memory"] = memory
+    system["gpu"] = gpu
+    system["network"] = network
+
+    if arc.get("sizeBytes"):
+        memory["arcBytes"] = arc.get("sizeBytes")
+
+    # Disk temperatures are shown per disk in the storage section. Keep the
+    # thermal card focused on CPU / discrete GPU / DIMM / NVMe / board.
+    sensors = [item for item in sensors if item.get("kind") not in ("hdd", "gpu")]
+    if gpu and gpu.get("discrete") and gpu.get("temperature") is not None:
+        sensors.append({
+            "label": "独立显卡",
+            "value": round(float(gpu["temperature"]), 1),
+            "kind": "gpu",
+            "max": 90,
+            "source": "GPU",
+        })
+    nvme_temps = [disk.get("temperature") for disk in disks if disk.get("type") == "NVMe" and disk.get("temperature") is not None]
+    if nvme_temps:
+        existing = next((item for item in sensors if item.get("kind") == "nvme"), None)
+        if existing:
+            existing["value"] = round(max(nvme_temps), 1)
+        else:
+            sensors.append({"label": "NVMe 最高", "value": round(max(nvme_temps), 1), "kind": "nvme", "max": 80, "source": "smartctl"})
+    priority = {"cpu": 0, "gpu": 1, "dimm": 2, "nvme": 4, "board": 5}
+    sensors.sort(key=lambda item: (priority.get(item.get("kind"), 9), str(item.get("label"))))
+
+    all_temps = [item.get("value") for item in sensors if item.get("value") is not None]
+    thermal = {
+        "max": round(max(all_temps), 1) if all_temps else None,
+        "sensors": sensors,
+        "fans": fans,
+        "voltages": [dict(item) for item in (fast.get("voltages") or [])],
+    }
+
+    smart_summary = {"checked": 0, "passed": 0, "warnings": 0, "failed": 0, "unknown": 0, "unavailable": 0}
+    for disk in disks:
+        if disk.get("smartAvailable") is False:
+            smart_summary["unavailable"] += 1
+        else:
+            smart_summary["checked"] += 1
+        health = disk.get("health")
+        if health == "PASSED":
+            smart_summary["passed"] += 1
+        elif health == "WARNING":
+            smart_summary["warnings"] += 1
+        elif health == "FAILED":
+            smart_summary["failed"] += 1
+        else:
+            smart_summary["unknown"] += 1
+
+    uptime, boot_time = fast.get("uptime", (0, iso_now()))
+    meta = {
+        "hostname": fast.get("hostname") or socket.gethostname(),
+        "displayName": (fast.get("hostname") or socket.gethostname()).split(".")[0].upper(),
+        "generatedAt": iso_now(),
+        "bootTime": boot_time,
+        "uptimeSeconds": uptime,
+        "source": "live",
+        "collectorMs": collector_ms,
+        "refreshSeconds": fast.get("interval", DEFAULT_INTERVAL),
+        "ip": (network or {}).get("ip"),
+        "version": VERSION,
+        "smartReady": bool(slow.get("disks") is not None and slow.get("completed")),
+    }
+
+    snapshot = {
+        "meta": meta,
+        "system": system,
+        "storage": {
+            "available": bool(pools) or bool(arc.get("available")),
+            "pools": pools,
+            "arc": arc,
+            "disks": disks,
+            "smartSummary": smart_summary,
+            "mdArrays": slow.get("mdArrays", []),
+            "docker": slow.get("docker", {}),
+        },
+        "thermal": thermal,
+        "power": {
+            "cpuPackageWatts": fast.get("cpuPowerWatts") if fast.get("cpuPowerWatts") is not None else cpu.get("packagePowerWatts"),
+            "ups": slow.get("ups"),
+        },
+        "services": slow.get("services", []),
+        "alerts": [],
+        "history": history,
+    }
+    snapshot["alerts"] = derive_alerts(snapshot)
+    return snapshot
+
+
+# ---------------------------------------------------------------------------
+# collector thread
+# ---------------------------------------------------------------------------
+
+
+class Collector:
+    def __init__(self, interval: int = DEFAULT_INTERVAL, smart_interval: int = DEFAULT_SMART_INTERVAL) -> None:
+        self.interval = max(2, int(interval))
+        self.smart_interval = max(10, int(smart_interval))
+        self._lock = threading.Lock()
+        self._snapshot = None
+        self._fast_ready = threading.Event()
+        self._full_ready = threading.Event()
+        self._stop = threading.Event()
+        self._history: deque[dict] = deque(maxlen=60)
+        self._thread = threading.Thread(target=self._run, name="homeport-collector", daemon=True)
+        self._cpu_tracker = CpuTracker()
+        self._rapl_tracker = RaplTracker()
+        self._network_tracker = NetworkTracker()
+        self._slow: dict = {"disks": None, "pools": [], "services": [], "mdArrays": [], "docker": {}, "system": {}, "ups": None, "completed": False}
+        self._slow_at = 0.0
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def get_snapshot(self, timeout: float = 3.5) -> dict | None:
+        self._fast_ready.wait(timeout)
+        self._full_ready.wait(max(0.0, timeout - 0.5))
+        with self._lock:
+            return self._snapshot
+
+    def _publish(self, fast: dict, slow: dict, collector_ms: int, full: bool) -> None:
+        history = {
+            "cpu": [item["cpu"] for item in self._history],
+            "memory": [item["memory"] for item in self._history],
+            "arc": [item["arc"] for item in self._history if item.get("arc") is not None],
+            "rx": [item["rx"] for item in self._history],
+            "tx": [item["tx"] for item in self._history],
+        }
+        snapshot = build_snapshot(fast, slow, history, collector_ms)
+        with self._lock:
+            self._snapshot = snapshot
+        if full:
+            self._full_ready.set()
+        else:
+            self._fast_ready.set()
+
+    def _collect_fast(self) -> dict:
+        hostname = socket.gethostname()
+        cpu = collect_cpu(self._cpu_tracker)
+        cpu_power = self._rapl_tracker.sample()
+        if cpu_power is not None:
+            cpu["packagePowerWatts"] = cpu_power
+        memory = collect_memory()
+        sensors, fans, voltages, _ = collect_hwmon()
+        gpu = collect_gpu()
+        network = self._network_tracker.sample()
+        arc = collect_arc()
+        pools = collect_pools_fast()
+        uptime, boot_time = collect_uptime()
+        for sensor in sensors:
+            if sensor.get("kind") == "cpu" and cpu.get("temperature") is None:
+                cpu["temperature"] = sensor.get("value")
+        if gpu and gpu.get("temperature") is None:
+            gpu_temps = [sensor["value"] for sensor in sensors if sensor.get("kind") == "gpu" and sensor.get("value") is not None]
+            if gpu_temps:
+                gpu["temperature"] = round(max(gpu_temps), 1)
+        return {
+            "hostname": hostname,
+            "uptime": (uptime, boot_time),
+            "system": {
+                "cpu": cpu,
+                "memory": memory,
+                "gpu": gpu,
+                "network": network,
+            },
+            "sensors": sensors,
+            "fans": fans,
+            "voltages": voltages,
+            "cpuPowerWatts": cpu_power,
+            "network": network,
+            "arc": arc,
+            "pools": pools,
+            "interval": self.interval,
+        }
+
+    def _collect_slow(self, fast: dict) -> dict:
+        pools, members = enrich_pools(fast.get("pools", []))
+        disks = collect_disks(members, self._slow.get("disks") or [])
+        services = collect_services()
+        md_arrays = collect_mdraid()
+        docker = collect_docker()
+        identity = collect_system_identity()
+        memory = dict(fast["system"].get("memory") or {})
+        collect_memory_hardware(memory)
+        identity["memory"] = memory
+        ups = collect_ups()
+        return {
+            "pools": pools,
+            "disks": disks,
+            "services": services,
+            "mdArrays": md_arrays,
+            "docker": docker,
+            "system": identity,
+            "ups": ups,
+            "completed": True,
+        }
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                fast = self._collect_fast()
+                now = time.time()
+                self._history.append({
+                    "t": now,
+                    "cpu": fast["system"]["cpu"].get("usage"),
+                    "memory": fast["system"]["memory"].get("percent"),
+                    "arc": fast.get("arc", {}).get("hitRate"),
+                    "rx": fast.get("network", {}).get("rxBps"),
+                    "tx": fast.get("network", {}).get("txBps"),
+                })
+                # Publish a fast snapshot immediately so the page can render.
+                self._publish(fast, self._slow, int((time.monotonic() - started) * 1000), full=False)
+                if self._slow.get("disks") is None or (time.time() - self._slow_at) >= self.smart_interval:
+                    slow = self._collect_slow(fast)
+                    self._slow = slow
+                    self._slow_at = time.time()
+                else:
+                    # Merge the latest memory and identity data into cached slow data.
+                    slow = dict(self._slow)
+                    system = dict(slow.get("system") or {})
+                    system["cpu"] = fast["system"].get("cpu")
+                    system["gpu"] = fast["system"].get("gpu")
+                    system["network"] = fast["system"].get("network")
+                    memory = dict(fast["system"].get("memory") or {})
+                    memory.update({key: value for key, value in (system.get("memory") or {}).items() if key in ("type", "modules")})
+                    system["memory"] = memory
+                    slow["system"] = system
+                self._publish(fast, slow, int((time.monotonic() - started) * 1000), full=True)
+            except Exception as exc:  # keep the collector alive no matter what
+                print("[collector] error:", exc, flush=True)
+            elapsed = time.monotonic() - started
+            self._stop.wait(max(1.0, self.interval - elapsed))
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+
+
+class MonitorHandler(BaseHTTPRequestHandler):
+    server_version = "HOMEPORT/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        # Keep the journal compact.
+        print("%s - %s" % (self.address_string(), fmt % args), flush=True)
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        if extra:
+            for key, value in extra.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
+
+    def _static(self, path: str) -> None:
+        if path in ("", "/"):
+            path = "/index.html"
+        if path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
+        if path.startswith("/assets/"):
+            target = (BASE_DIR / path.lstrip("/")).resolve()
+            try:
+                target.relative_to(ASSETS_DIR.resolve())
+            except ValueError:
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
+                return
+        elif path in ("/index.html", "/manifest.webmanifest"):
+            target = (BASE_DIR / path.lstrip("/")).resolve()
+            try:
+                target.relative_to(BASE_DIR)
+            except ValueError:
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
+                return
+        else:
+            self._send(404, b"Not found", "text/plain; charset=utf-8")
+            return
+        if not target.is_file():
+            self._send(404, b"Not found", "text/plain; charset=utf-8")
+            return
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._send(500, b"Unable to read file", "text/plain; charset=utf-8")
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        content_type = (mime or "application/octet-stream") + ("; charset=utf-8" if mime and mime.startswith("text/") else "")
+        cache = "no-cache" if target.suffix in (".html", ".webmanifest") else "public, max-age=300"
+        csp = (
+            "default-src 'self'; "
+            "img-src 'self' data:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
+            "connect-src 'self'; "
+            "font-src 'self'; "
+            "base-uri 'none'; "
+            "form-action 'self'; "
+            "frame-ancestors 'self'"
+        )
+        self._send(200, body, content_type, {"Cache-Control": cache, "Content-Security-Policy": csp})
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if path == "/api/status":
+            snapshot = self.server.collector.get_snapshot(3.5)
+            if snapshot is None:
+                self._json(503, {"error": "collector warming up", "retryAfter": 3})
+                return
+            self._json(200, snapshot)
+            return
+        if path == "/api/health":
+            snapshot = self.server.collector.get_snapshot(0.1)
+            self._json(200 if snapshot else 503, {
+                "status": "ok" if snapshot else "warming",
+                "version": VERSION,
+                "generatedAt": snapshot.get("meta", {}).get("generatedAt") if snapshot else None,
+            })
+            return
+        self._static(path)
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+
+class MonitorHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, address, handler, collector: Collector):
+        self.collector = collector
+        super().__init__(address, handler)
+
+
+# ---------------------------------------------------------------------------
+# entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="HOMEPORT NAS status collector and dashboard")
+    parser.add_argument("--host", default="0.0.0.0", help="listen address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8090, help="listen port (default: 8090)")
+    parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="fast sampling interval in seconds")
+    parser.add_argument("--smart-interval", type=int, default=DEFAULT_SMART_INTERVAL, help="SMART/ZFS detail refresh interval in seconds")
+    args = parser.parse_args()
+
+    collector = Collector(interval=args.interval, smart_interval=args.smart_interval)
+    collector.start()
+    server = MonitorHTTPServer((args.host, args.port), MonitorHandler, collector)
+
+    def shutdown(_signum=None, _frame=None):
+        threading.Thread(target=server.shutdown, name="homeport-shutdown", daemon=True).start()
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    host = args.host
+    print("HOMEPORT NAS Monitor %s" % VERSION, flush=True)
+    print("  dashboard: http://%s:%d/" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, args.port), flush=True)
+    print("  api:       http://%s:%d/api/status" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, args.port), flush=True)
+    print("  interval:  %ss fast / %ss SMART" % (args.interval, args.smart_interval), flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        collector.stop()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

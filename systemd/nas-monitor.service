@@ -1,0 +1,62 @@
+[Unit]
+Description=HOMEPORT NAS Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=homeport
+Group=homeport
+WorkingDirectory=/opt/nas-monitor
+ExecStart=/usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --host 0.0.0.0 --port 8090
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=NAS_MONITOR_DOCKER_API=http://127.0.0.1:2377
+UMask=0077
+
+# 读取 SATA SMART / i2c / 光模块所需的最小能力集。
+# 默认不授予 CAP_SYS_ADMIN；NVMe SMART 管理命令需要它，安装时用
+# INSTALL_NVME_SMART=1 生成 /etc/systemd/system/nas-monitor.service.d/
+# 10-nvme-smart.conf 再单独加回。dmidecode 在 Debian 12 上走
+# /sys/firmware/dmi/tables/DMI，不需要 /dev/mem。
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+AmbientCapabilities=CAP_SYS_RAWIO CAP_DAC_READ_SEARCH CAP_NET_ADMIN
+NoNewPrivileges=true
+
+# 设备白名单：systemd 的设备节点路径不支持通配符，这里使用设备组。
+# 磁盘只给 r：监控只执行 smartctl -a / zpool status / zfs list 等只读命令。
+# /dev/zfs 必须保留 rw，libzfs 初始化会以读写方式打开它；实测改为 r 会直接
+# 报 "Failed to initialize the libzfs library"。
+DevicePolicy=closed
+DeviceAllow=char-sg* rw
+DeviceAllow=char-bsg* rw
+DeviceAllow=char-i2c* rw
+DeviceAllow=char-nvidia* rw
+DeviceAllow=char-drm* rw
+DeviceAllow=block-sd* r
+DeviceAllow=block-blkext* r
+DeviceAllow=block-md* r
+DeviceAllow=block-device-mapper* r
+DeviceAllow=/dev/zfs rw
+
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

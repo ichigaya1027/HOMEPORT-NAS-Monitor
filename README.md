@@ -1,0 +1,532 @@
+# HOMEPORT · NAS 状态中心
+
+一个面向 **Debian NAS** 的只读监控网页：CPU / 内存、RECC 内存温度、主板电压、ZFS、SMART、CPU / GPU 功耗、mdadm、25G 光模块、Docker 与机器配置集中在一页，桌面和手机都能看。
+
+> 完整使用与部署文档：[Markdown](docs/HOMEPORT-使用说明.md) · [HTML](docs/HOMEPORT-使用说明.html)
+
+> **v1.2.5**：安装脚本校验 `NAS_MONITOR_DIR`（拒绝相对路径、`&`/`|`/空白），并在部署后显式检查 Docker socket ACL，不再静默吞掉授权失败。
+
+> **v1.2.4**：安全加固——默认移除 `/dev/mem` 和 `CAP_SYS_ADMIN`，磁盘设备只给读权限，`/dev/zfs` 保持 `rw`；NVMe SMART 用 `INSTALL_NVME_SMART=1` 单独开启。
+
+> **v1.2.3**：温度与散热区块移除“硬盘最高”（硬盘温度只看下方硬盘详情）；检测到独立显卡时显示单一“独立显卡”温度。
+
+> **v1.2.2**：Docker 代理不再以 root 运行，改为专用账户 `homeport-docker` + `/run/docker.sock` ACL；新增 `homeport-docker-acl.service`，并支持 `INSTALL_DOCKER_PROXY=0` 完全跳过 Docker 监控。
+
+
+![HOMEPORT NAS 状态中心桌面预览](docs/preview-desktop.png)
+
+<p align="center">
+  <img src="docs/preview-mobile.png" width="360" alt="手机端预览">
+</p>
+
+
+- 前端：原生 HTML / CSS / JS，无构建步骤、无 CDN、离线可用
+- 后端：Python 3 标准库单文件采集器，只在需要时调用系统工具
+- 主题：深色 / 浅色，跟随按钮切换并记忆选择
+- 自适应：桌面宽屏、平板、手机三档布局
+- 自带演示数据：没有后端也能直接预览全部监控项
+
+## 页面包含什么
+
+| 区域 | 内容 |
+| --- | --- |
+| 顶栏 | 当前日期、时间（每秒更新）、时区、主机名、手动刷新、主题切换 |
+| 总览 | CPU、内存、ZFS ARC 命中率、最高温度四项 KPI，以及全局健康状态 |
+| 告警 | SMART / ZFS / 温度 / 容量 / UPS 汇总，按严重程度排序 |
+| 处理器与内存 | CPU / 内存环形仪表、负载均值、频率、进程数、交换空间、32 线程负载条、5 分钟趋势 |
+| ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限 |
+| 温度与散热 | CPU、独立显卡、NVMe、RECC 内存、主板温度，风扇转速，APC UPS 状态；硬盘温度在下方硬盘详情 |
+
+> 硬盘温度仍保留在下方“硬盘健康”详情和温度告警中；温度卡片不再重复显示“硬盘最高”。
+| 供电与功耗 | 主板 +3.3V / +5V / +12V / Vcore，CPU 封装 RAPL 功耗，GPU 功耗与占用 |
+| 系统盘阵列 | mdadm RAID 健康、成员数、重建进度、SSD 寿命消耗 |
+| 网络与服务 | 25G 链路速率、光模块温度 / TX / RX 光功率、接口 / IP、SMB / NFS / Plex / Tailscale 状态 |
+| Docker | 容器名称与运行状态（只读列表，不显示日志，也不提供操作） |
+| 机器配置 | CPU、NVIDIA / AMD / Intel 显卡、内存、主板、Debian、内核、ZFS、网卡 |
+| 硬盘健康 | 每块盘的温度、通电时间、SMART 状态；点开查看关键属性、备用空间、历史记录与异常项 |
+
+SMART 有异常时，硬盘卡片顶部会直接显示异常项和原始值，例如：
+
+```
+sdc 发现 SMART 异常
+05 重分配扇区 = 8 · C5 待映射扇区 = 2
+```
+
+
+## SMART 告警策略
+
+v1.1.0 起只把真正影响数据安全的关键指标计入“需要关注”；v1.1.1 补充 NVMe `0E` 与 `03`；v1.2.0 保持该策略并新增硬件监控：
+
+| 类别 | 监控项 | 说明 |
+| --- | --- | --- |
+| 坏道 / 坏块 | ATA `05`、`A0`、`B8`、`BB`、`C5`、`C6`；NVMe `0E` `media_errors` | `05` 重分配扇区、`C5` 待映射扇区、`C6` 离线不可纠正等非 0 时告警；NVMe 0E 非 0 按严重异常处理 |
+| 备用空间 | NVMe `03` `available_spare`；SATA `E7` / `E8` / `E9` | 低于阈值或一次采样下降 ≥ 5% 时告警 |
+| 寿命 | NVMe `percentage_used`；SATA SSD 剩余寿命 / 磨损指示 | 寿命消耗 ≥ 90% 时告警 |
+| 整体健康 | `SMART overall-health` | 自检失败时告警 |
+
+以下项目**只作为历史记录展示，不再计入头部告警或硬盘健康状态**：
+
+- `C4` 重分配事件数
+- `C7` 接口 CRC 错误数
+- ATA / NVMe 错误日志条数
+- 异常断电次数
+
+SMART 项目编号统一显示为两位十六进制，例如 `05`、`0E`、`B8`、`C5`、`C7`。这样一块只有历史 CRC、但 05/C5/C6 都为 0 的硬盘会显示“正常”，历史值仍可在硬盘详情里查看。
+
+NVMe 的 `0E`（Media and Data Integrity Errors，介质与数据完整性错误）非 0 时不是普通提示：它通常意味着已经出现无法纠正的坏块或数据损坏风险，页面会按严重异常处理，建议立即备份并考虑更换。
+
+
+## 新增硬件监控
+
+### RECC 内存温度
+
+每条 DDR4 RECC 的 TSOD 通常通过 `jc42` 驱动暴露为独立 hwmon：
+
+```bash
+sudo modprobe jc42
+sensors | grep -i -A2 'jc42\|dimm'
+```
+
+页面会把每条内存显示为“内存 1”“内存 2”，并纳入温度告警。DDR5 的 `spd5118` 也在识别范围内。
+
+### 主板电压
+
+从 Super I/O（`nct6775`、`it87` 等）读取 `in*_input`，识别并显示：
+
+- `+3.3V`
+- `+5V`
+- `+12V`
+- `Vcore`
+
+电压偏离标称值 5% 时提示，偏离 10% 时严重告警。部分主板驱动不提供标签，则不会猜测电压数值。
+
+### CPU 封装功耗
+
+读取 Intel RAPL：
+
+```text
+/sys/class/powercap/intel-rapl:0/energy_uj
+```
+
+通过累计能量差值计算实时瓦数。AMD CPU 如果没有对应的 powercap 接口，页面显示“—”，不会伪造数值。
+
+### 显卡兼容
+
+- **NVIDIA**：`nvidia-smi`，读取名称、温度、占用、显存、功耗、驱动、NVENC / NVDEC 占用
+- **AMD**：`amdgpu` DRM / hwmon，读取温度、功耗、占用、VRAM
+- **Intel 独显**：`xe` / `i915` DRM / hwmon，读取温度、功耗、占用、显存
+- 多显卡时优先选择独显；AMD / Intel 没有统一的编码器占用接口时，编解码显示“—”
+
+### 系统盘阵列
+
+读取 `/proc/mdstat` 和 `/sys/block/md*/md`，监控 mdadm RAID 健康、`2/2` 成员数、重建进度，并从成员硬盘的 SMART 中汇总 SSD 寿命消耗。降级或故障会进入顶部告警。
+
+### 25G 网卡与光模块
+
+链路速率直接取 `/sys/class/net/<iface>/speed`，25G 会显示为 `25 GbE`。光模块通过：
+
+```bash
+sudo ethtool -m <iface>
+```
+
+读取温度、电压、TX / RX 光功率。需要网卡驱动支持，并且采集服务拥有 `CAP_NET_ADMIN`。
+
+### Docker 容器状态
+
+监控服务和 Docker 代理都**不会加入 `docker` 组**（该组等价于 root 权限）。v1.2.2 起改用“专用账户 + socket ACL”：
+
+- `homeport-docker-proxy.service` 以系统账户 **`homeport-docker`** 运行，`CapabilityBoundingSet` 为空
+- `homeport-docker-acl.service` 只做一件事：给 `/run/docker.sock` 增加 `u:homeport-docker:rw` ACL
+- 代理只监听 `127.0.0.1:2377`
+- 只允许 `GET /containers/json?all=1`
+- 只返回容器名称和状态，拒绝 start / stop / exec / logs 等路径
+
+如果安装时检测到 `/var/run/docker.sock`，`install.sh` 会自动创建两个账户、安装 ACL 服务并启动代理；否则 Docker 区块隐藏。需要明确的是：**能访问 Docker socket 仍然等价于 Docker root**，ACL 方案的目的不是把代理变成低权限 Docker 客户端，而是让它不再是 UID 0，减少 Docker 之外的宿主机文件读取和信号权限。
+
+如果不需要 Docker 监控，安装时设置 `INSTALL_DOCKER_PROXY=0` 即可完全跳过代理。
+
+> 整机墙上总功耗没有实现，页面只显示 CPU / GPU 等局部功耗。
+
+## 运行账户与权限
+
+`install.sh` 会创建两个不可登录的系统账户：
+
+| 账户 | 用途 |
+| --- | --- |
+| `homeport` | 采集器 + Web 服务；只加入 `video` / `render`（如果存在） |
+| `homeport-docker` | Docker 只读代理；不加入 `docker` 组，只通过 socket ACL 访问 |
+
+```bash
+# 两个账户都应该不可登录、无家目录、密码锁定
+id homeport
+id homeport-docker
+getent passwd homeport homeport-docker
+passwd -S homeport homeport-docker
+
+# 确认代理账户没有被加入 docker 组
+id -nG homeport-docker
+```
+
+- `--system --no-create-home --shell /usr/sbin/nologin`
+- `passwd -l` 锁定密码
+- 不加入 `docker`、`disk` 等高风险组
+- 安装脚本会主动移除两个账户上遗留的 `docker` 组成员身份
+- 仅在存在 `video` / `render` 组时把 `homeport` 加入，用于读取 GPU 设备
+
+服务使用最小能力集：
+
+| 能力 | 用途 |
+| --- | --- |
+| `CAP_SYS_RAWIO` | SATA SMART、部分硬件访问 |
+| `CAP_DAC_READ_SEARCH` | 读取 DMI、RAPL、i2c/hwmon 等 root-only 文件 |
+| `CAP_NET_ADMIN` | `ethtool -m` 光模块诊断 |
+
+默认**不授予** `CAP_SYS_ADMIN`。NVMe SMART 管理命令通常需要它，安装时显式开启：
+
+```bash
+sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
+```
+
+开启后安装脚本会生成 `/etc/systemd/system/nas-monitor.service.d/10-nvme-smart.conf`，只给这个 drop-in 加回 `CAP_SYS_ADMIN`。
+
+同时使用：
+
+- `CapabilityBoundingSet` 默认限定为上述三项
+- `DevicePolicy=closed` + 设备白名单（`block-sd* r`、`block-blkext* r`、`block-md* r`、`/dev/zfs rw`、`char-sg* rw` 等）
+- 不再允许 `/dev/mem`；dmidecode 在 Debian 12 上读 `/sys/firmware/dmi/tables/DMI`
+- 磁盘设备只给 `r`；`/dev/zfs` 必须保持 `rw`，libzfs 初始化需要写打开
+- `ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`
+- `NoNewPrivileges=true`
+- 项目文件 `root:root` 且只读，服务账户没有写权限
+
+## 快速预览
+
+### 方式一：直接看演示
+
+```bash
+cd nas-monitor
+python3 -m http.server 8080
+# 浏览器打开 http://NAS-IP:8080/?demo=1
+```
+
+也可以直接双击 `index.html`；前端检测到 `file:` 协议会自动使用演示数据。
+
+### 方式二：运行真实采集
+
+```bash
+cd nas-monitor
+sudo python3 server/nas_monitor.py --host 0.0.0.0 --port 8090
+# 打开 http://NAS-IP:8090/
+```
+
+> 手动运行采集器时，SMART 需要 root 或相应能力；使用 systemd 安装时由不可登录的 `homeport` 账户和受限能力集运行。页面和 API 都是只读的，没有任何写入接口。
+
+## Debian 安装
+
+以下以 **Debian 12 (bookworm)** 为例，Debian 13 (trixie) 同样适用。
+
+### 1. 安装依赖
+
+```bash
+sudo apt update
+sudo apt install -y python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
+```
+
+`acl` 提供 `setfacl`，是 v1.2.2 Docker 代理非 root 方案所必需的；`curl` 仅用于文档里的验证命令。
+
+按需补充：
+
+```bash
+# 采集 NVMe 额外信息（可选）
+sudo apt install -y nvme-cli
+
+# APC UPS 监控（可选，安装后启动 apcupsd）
+sudo apt install -y apcupsd
+
+# NVIDIA 显卡温度 / 显存 / 功耗（需先安装官方驱动）
+nvidia-smi
+```
+
+ZFS 相关命令来自系统已有的 `zfsutils-linux`，本项目**不会**自动安装或修改 ZFS。先确认：
+
+```bash
+zpool list
+zfs list
+```
+
+### 2. 安装为 systemd 服务
+
+```bash
+cd nas-monitor
+sudo chmod +x install.sh
+# 普通 SATA / ZFS 机器：
+sudo env INSTALL_DEPS=1 ./install.sh
+# 有 NVMe 且需要 NVMe SMART：
+sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
+```
+
+手动安装需要自行完成脚本里的账户创建、能力集配置和三个 systemd 单元安装；建议直接使用 `install.sh`，避免漏掉 `homeport` / `homeport-docker` 账户、ACL 服务或 Docker 代理。
+
+查看状态与日志：
+
+```bash
+systemctl status nas-monitor
+systemctl status homeport-docker-acl
+systemctl status homeport-docker-proxy
+systemctl show homeport-docker-proxy -p User -p Group -p CapabilityBoundingSet
+getfacl -p /run/docker.sock
+journalctl -u nas-monitor -f
+```
+
+打开：
+
+```
+http://<NAS-IP>:8090/
+```
+
+### 3. 从旧版本升级
+
+v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
+
+```bash
+cd nas-monitor
+sudo ./install.sh
+```
+
+脚本会创建/更新两个账户、安装新版 systemd 单元、设置只读文件权限，并在存在 Docker socket 时启用 ACL 服务和只读代理。升级后确认：
+
+```bash
+id homeport
+id homeport-docker
+systemctl status nas-monitor --no-pager
+systemctl status homeport-docker-acl --no-pager
+systemctl status homeport-docker-proxy --no-pager
+getfacl -p /run/docker.sock
+```
+
+### 4. 可选：Nginx + 局域网访问限制
+
+参考 [`examples/nginx.conf`](examples/nginx.conf)，把 8090 隐藏到反向代理后面，并加上 Basic Auth 或 HTTPS：
+
+```bash
+sudo apt install -y nginx apache2-utils
+sudo htpasswd -c /etc/nginx/.htpasswd admin
+sudo cp examples/nginx.conf /etc/nginx/sites-available/nas-monitor
+sudo ln -s /etc/nginx/sites-available/nas-monitor /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+**不要把 8090 或监控页直接暴露到公网。** 页面展示主机名、IP、硬盘序列号、温度、容量等信息，应该只在内网使用。
+
+## 运行参数
+
+```bash
+sudo python3 server/nas_monitor.py \
+  --host 0.0.0.0 \
+  --port 8090 \
+  --interval 5 \
+  --smart-interval 30
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--host` | `0.0.0.0` | 监听地址 |
+| `--port` | `8090` | 监听端口 |
+| `--interval` | `5` | 快速指标（CPU / 内存 / 温度 / 网络）刷新秒数 |
+| `--smart-interval` | `30` | SMART / ZFS 数据集 / 服务等慢指标刷新秒数 |
+
+自定义服务列表（`名称:unit` 或 `名称=unit`，逗号分隔）：
+
+```bash
+sudo NAS_MONITOR_SERVICES="SMB:smbd,NFS:nfs-server,Docker:docker,Plex:plexmediaserver,Immich:immich-server" \
+  python3 server/nas_monitor.py
+```
+
+写到 systemd 中时，取消 service 文件里 `Environment=NAS_MONITOR_SERVICES=...` 的注释并修改。
+
+## 数据来源
+
+| 数据 | 来源 |
+| --- | --- |
+| CPU / 内存 / 负载 / 运行时间 | `/proc/stat`、`/proc/meminfo`、`/proc/loadavg`、`/proc/uptime`、`/sys/devices/system/cpu` |
+| 温度 / 风扇 | `/sys/class/hwmon`（coretemp、k10temp、nct6775、nvme、amdgpu 等） |
+| RECC 内存温度 | `jc42` / `spd5118` 每条内存的 hwmon |
+| 主板电压 | hwmon `in*_input`（nct6775 / it87 等） |
+| CPU 功耗 | `/sys/class/powercap/intel-rapl:0/energy_uj` 差值 |
+| GPU | `nvidia-smi`，或 `/sys/class/drm` 的 AMD / Intel 传感器；功耗来自 hwmon / nvidia-smi |
+| ZFS 容量 / 健康 | `zpool list` |
+| ZFS Scrub / 错误 | `zpool status -P` |
+| ZFS 数据集 | `zfs list -Hp` |
+| ARC 命中率 | `/proc/spl/kstat/zfs/arcstats` |
+| 硬盘列表 | `lsblk -J -b` |
+| SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
+| 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
+| 系统盘阵列 | `/proc/mdstat`、`/sys/block/md*/md` |
+| 光模块 | `ethtool -m <iface>`，链路速率来自 sysfs |
+| 服务 | `systemctl show` |
+| Docker | `homeport-docker-proxy` 的只读容器列表接口 |
+| UPS | `apcaccess status` |
+| 机器配置 | `/etc/os-release`、`/sys/class/dmi/id`、`dmidecode -t memory` |
+
+所有外部命令都通过固定参数列表执行，不经过 shell；没有写入、删除或执行用户输入的命令的接口。
+
+## API
+
+`GET /api/status` 返回页面使用的完整 JSON，`GET /api/health` 返回采集器健康状态。
+
+关键结构：
+
+```jsonc
+{
+  "meta": { "hostname": "nas", "generatedAt": "...", "uptimeSeconds": 123, "source": "live" },
+  "system": {
+    "cpu": { "usage": 23.4, "temperature": 52, "perCore": [/*...*/] },
+    "memory": { "totalBytes": 0, "usedBytes": 0, "percent": 38.2, "arcBytes": 0 },
+    "gpu": { "name": "NVIDIA Quadro P400", "vendor": "NVIDIA", "temperature": 47, "usage": 18, "powerWatts": 30.8, "encoderUsage": 12, "decoderUsage": 4 },
+    "network": { "iface": "bond0", "speedMbps": 25000, "rxBps": 2420000, "txBps": 840000,
+      "optical": { "temperature": 42.5, "txPowerDbm": -2.1, "rxPowerDbm": -3.2 } }
+  },
+  "storage": {
+    "pools": [{ "name": "vault", "health": "ONLINE", "capacity": 76.4, "datasets": [] }],
+    "arc": { "hitRate": 97.8, "dataHitRate": 98.2, "metadataHitRate": 96.4 },
+    "disks": [{
+      "id": "sdc", "health": "WARNING",
+      "issues": [{ "code": "05", "name": "重分配扇区", "raw": 8 }],
+      "history": [{ "code": "C7", "name": "接口 CRC 错误", "raw": 114 }],
+      "sparePercent": null, "wearPercent": null
+    }],
+    "smartSummary": { "checked": 10, "passed": 9, "warnings": 1, "failed": 0 },
+    "mdArrays": [{ "name": "md0", "level": "raid1", "active": 2, "total": 2, "health": "ONLINE", "members": ["sdg", "sdh"] }],
+    "docker": { "available": true, "containers": [{ "name": "plex", "state": "running" }] }
+  },
+  "thermal": { "max": 52, "sensors": [], "fans": [], "voltages": [{ "label": "+12V", "value": 12.08, "nominal": 12 }] },
+  "power": { "cpuPackageWatts": 38.6, "ups": null },
+  "services": [],
+  "alerts": [],
+  "history": { "cpu": [], "memory": [], "arc": [], "rx": [], "tx": [] }
+}
+```
+
+## 常见问题
+
+### 看不到硬盘或 SMART
+
+页面现在会区分 **SMART 可用 / 状态未知 / 数据不可用**，不会再在没有属性时显示绿色“未发现异常”。如果全部硬盘都显示“不可用”：
+
+```bash
+# 先确认 root 能读取，排除硬件/SMART 本身问题
+sudo smartctl -a -j /dev/sda | head -40
+sudo smartctl -a -j /dev/sdb | head -40
+
+# 查看服务实际允许的设备
+systemctl show nas-monitor -p User -p AmbientCapabilities -p DevicePolicy -p DeviceAllow
+```
+
+确认 `DeviceAllow` 是设备组（例如 `block-sd*`、`block-blkext*`），**不是** `/dev/sd*` 这种路径通配符；systemd 的设备节点路径不支持通配符，旧配置会让 `smartctl` 收到 `Operation not permitted`。v1.2.1 已修复。
+
+- USB 硬盘盒可能需要 `-d sat`，采集器会自动尝试 `sat`、`usbjmicron`、`usbsunplus`。
+- 硬件 RAID 卡（MegaRAID / 3ware）通常需要 `-d megaraid,N`，当前版本未自动识别；建议使用 HBA / JBOD 直通，或在 `read_smart()` 中扩展设备类型。
+- 部分 NVMe 在虚拟机中不透传 SMART，会显示“不可用”。
+
+### 没有温度
+
+```bash
+sudo apt install lm-sensors
+sudo sensors-detect
+sudo modprobe coretemp       # Intel CPU
+sudo modprobe k10temp        # AMD CPU
+sudo modprobe nct6775        # 常见主板传感器
+sudo modprobe drivetemp      # 部分 SATA 硬盘温度
+sensors
+```
+
+### 没有 ZFS 数据
+
+```bash
+zpool list
+zpool status
+zfs list
+```
+
+如果命令正常但页面为空，检查采集器用户是否有权限读取 ZFS，以及 systemd 服务是否在 ZFS 导入之后启动。
+
+### 显卡没有数据
+
+```bash
+nvidia-smi
+```
+
+NVIDIA 需要官方驱动；AMD 通过 `amdgpu` 的 hwmon 读取温度，显存信息依赖内核版本。
+
+### Docker 容器不显示 / 代理权限被拒绝
+
+先确认代理账户和 ACL：
+
+```bash
+id homeport-docker
+systemctl status homeport-docker-acl --no-pager
+systemctl status homeport-docker-proxy --no-pager
+getfacl -p /run/docker.sock
+journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
+```
+
+常见原因：
+
+- `setfacl` 没装：`sudo apt install -y acl`，然后 `sudo systemctl restart homeport-docker-acl`
+- Docker 重启后 socket 被重建、ACL 丢失：`sudo systemctl restart homeport-docker-acl`（正常由 `PartOf=docker.service` 自动重跑）
+- 代理账户被误加入 `docker` 组：用 `id -nG homeport-docker` 检查并移除
+- 安装时没有 Docker socket：后来才装 Docker，需要重新运行 `sudo ./install.sh`
+- 不想监控 Docker：`sudo env INSTALL_DOCKER_PROXY=0 ./install.sh`，或 `systemctl disable --now homeport-docker-proxy homeport-docker-acl`
+
+### 页面显示“演示数据”
+
+说明前端没有连上 `/api/status`。检查：
+
+1. 采集器是否在运行：`systemctl status nas-monitor`
+2. 端口是否被防火墙拦截：`ss -lntp | grep 8090`
+3. 反向代理是否正确转发 `/api/status`
+4. 直接用 `curl http://127.0.0.1:8090/api/status` 验证（Debian 可 `apt install curl`）
+
+## 文件结构
+
+```
+nas-monitor/
+├── index.html                  # 页面结构
+├── manifest.webmanifest        # PWA / 添加到主屏幕
+├── assets/
+│   ├── styles.css              # 主题与响应式布局
+│   ├── app.js                  # 渲染、轮询、图表、交互
+│   ├── demo-data.js            # 内置演示数据
+│   └── favicon.svg
+├── server/nas_monitor.py       # 采集器 + HTTP 服务
+├── server/docker_proxy.py      # Docker 只读容器列表代理
+├── systemd/nas-monitor.service # 以 homeport 账户运行
+├── systemd/homeport-docker-acl.service # 给 socket 增加代理账户 ACL
+├── systemd/homeport-docker-proxy.service # 以 homeport-docker 账户运行
+├── examples/nginx.conf
+├── docs/                       # 桌面 / 手机 / 浅色预览图
+├── install.sh
+└── README.md
+```
+
+## 安全说明
+
+- 仅提供 `GET /api/status`、`GET /api/health` 和静态文件，没有写入接口。
+- 外部命令使用固定参数数组，不拼接 shell。
+- 监控服务以不可登录的 `homeport` 账户运行，不再使用 root；默认只保留 `CAP_SYS_RAWIO`、`CAP_DAC_READ_SEARCH`、`CAP_NET_ADMIN`。
+- 默认不授予 `CAP_SYS_ADMIN`，并删除 `/dev/mem` 白名单；NVMe SMART 需要时用 `INSTALL_NVME_SMART=1` 单独开启。
+- 磁盘设备（`block-sd*`、`block-blkext*`）只给读权限；`/dev/zfs` 因 libzfs 限制保留 `rw`，监控只执行只读 ZFS 命令。
+- Docker 代理以独立的 `homeport-docker` 账户运行，不加入 `docker` 组；通过 `/run/docker.sock` 的 ACL 访问，代理只返回容器名称和状态。
+- Docker socket 本身仍等价于 Docker root：ACL 只解决“代理进程不是 UID 0”，不能防止代理被利用后通过 Docker API 逃逸。最彻底的做法是不启用 Docker 监控。
+- 建议绑定内网地址，或通过 Nginx 加 Basic Auth / HTTPS，并限制来源网段。
+- 页面会展示序列号、IP、主机名等信息，分享截图前请自行确认。
+
+## 已知限制
+
+- 采集器读取的是 Linux sysfs / 标准命令，未针对 TrueNAS、Unraid、群晖等专用系统做适配。
+- 硬件 RAID 卡后的硬盘可能需要额外 `smartctl -d` 参数。
+- 温度、风扇、GPU、电压、光模块字段取决于驱动是否暴露 hwmon / ethtool 或工具是否安装；缺失时会显示“—”，不会编造数据。
+- AMD / Intel 显卡通常没有统一的 NVENC/NVDEC 对应接口，编解码占用会显示“—”；NVIDIA 通过 `nvidia-smi` 读取。
+- CPU 封装功耗依赖 Intel RAPL；AMD 平台没有对应 powercap 接口时显示“—”。
+- 整机墙上总功耗按要求未实现。
+- 前端每 5 秒拉取一次数据并更新趋势图；SMART 每 30 秒刷新，避免频繁唤醒机械硬盘。

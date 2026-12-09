@@ -1,0 +1,19 @@
+{
+  "name": "HOMEPORT NAS 状态中心",
+  "short_name": "HOMEPORT",
+  "description": "NAS 温度、CPU、内存、ZFS、SMART 与系统配置实时监控。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#080d15",
+  "theme_color": "#080d15",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

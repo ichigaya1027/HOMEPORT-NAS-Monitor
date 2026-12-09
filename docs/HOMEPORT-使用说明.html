@@ -1,0 +1,1073 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HOMEPORT NAS 状态中心 · 使用与部署说明</title>
+<style>
+:root {
+  --ink: #162234;
+  --muted: #5d6d82;
+  --line: #d9e2ee;
+  --teal: #0a9b82;
+  --teal-dark: #087463;
+  --teal-soft: #e8f7f3;
+  --blue: #3479d8;
+  --bg: #f3f7fb;
+  --code: #f2f6fa;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Zen Hei", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink);
+  font-size: 10.5pt;
+  line-height: 1.75;
+  background: #fff;
+}
+.cover {
+  min-height: 257mm;
+  page-break-after: always;
+  position: relative;
+  overflow: hidden;
+  padding: 32mm 22mm 22mm;
+  background:
+    radial-gradient(500px 400px at 90% 5%, rgba(69, 224, 192, .17), transparent 70%),
+    radial-gradient(500px 420px at 10% 100%, rgba(110, 168, 255, .13), transparent 72%),
+    #f7fafc;
+  border: 1px solid #e6edf4;
+}
+.cover-band {
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 9mm;
+  background: linear-gradient(90deg, #45e0c0, #6ea8ff 60%, #b095ff);
+}
+.cover-inner { position: relative; }
+.cover-logo { display: flex; gap: 6px; margin-bottom: 18mm; }
+.cover-logo span {
+  width: 13mm; height: 3mm; border-radius: 2mm;
+  background: linear-gradient(90deg, var(--teal), #3fb6d8);
+}
+.cover-kicker {
+  color: var(--teal-dark);
+  font-size: 9pt;
+  font-weight: 700;
+  letter-spacing: .18em;
+  margin-bottom: 8mm;
+}
+.cover h1 {
+  font-size: 34pt;
+  line-height: 1.15;
+  letter-spacing: -.04em;
+  margin: 0 0 4mm;
+}
+.cover h2 {
+  font-size: 22pt;
+  font-weight: 500;
+  color: #3d536a;
+  margin: 0;
+  letter-spacing: .02em;
+}
+.cover-lead {
+  margin: 10mm 0 16mm;
+  color: var(--muted);
+  font-size: 11pt;
+  letter-spacing: .04em;
+}
+.cover-meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6mm; margin-top: 24mm; }
+.cover-meta div { padding-top: 3mm; border-top: 1px solid #cfdae7; }
+.cover-meta span { display: block; color: #7b8ca0; font-size: 8pt; letter-spacing: .08em; }
+.cover-meta strong { display: block; margin-top: 1mm; font-size: 12pt; color: #20354b; }
+.cover-note {
+  margin-top: 18mm;
+  color: #7b8ca0;
+  font-size: 8.5pt;
+  letter-spacing: .08em;
+}
+.toc-page {
+  page-break-after: always;
+  padding-top: 4mm;
+}
+.toc-page h2 {
+  margin: 0 0 6mm;
+  font-size: 18pt;
+  border: 0;
+  padding: 0;
+}
+.toc-page .toc > ul { list-style: none; padding-left: 0; columns: 2; column-gap: 12mm; }
+.toc-page .toc ul { list-style: none; padding-left: 5mm; }
+.toc-page li { margin: 0 0 1.2mm; font-size: 9.2pt; line-height: 1.55; break-inside: avoid; }
+.toc-page a { color: #334960; text-decoration: none; }
+.toc-page > ul > li > a { font-weight: 600; color: #153c55; }
+.doc-content h1 {
+  break-before: page;
+  page-break-before: always;
+  font-size: 19pt;
+  line-height: 1.3;
+  color: #102b43;
+  border: 0;
+  border-bottom: 2px solid var(--teal);
+  padding: 0 0 3mm;
+  margin: 0 0 7mm;
+}
+.doc-content h1:first-child { break-before: auto; page-break-before: auto; }
+.doc-content h2 {
+  break-after: avoid;
+  page-break-after: avoid;
+  font-size: 13.5pt;
+  color: #173b55;
+  margin: 8mm 0 3mm;
+  padding-left: 3mm;
+  border-left: 3px solid var(--teal);
+}
+.doc-content h3 {
+  break-after: avoid;
+  page-break-after: avoid;
+  font-size: 11.5pt;
+  color: #24475f;
+  margin: 6mm 0 2mm;
+}
+.doc-content p { margin: 2.2mm 0; }
+.doc-content ul, .doc-content ol { margin: 2mm 0 3mm; padding-left: 7mm; }
+.doc-content li { margin: 1mm 0; }
+.doc-content a { color: #146e8c; }
+.doc-content code {
+  font-family: "SFMono-Regular", "Cascadia Code", "Roboto Mono", "WenQuanYi Zen Hei Mono", monospace;
+  font-size: 8.5pt;
+  background: var(--code);
+  border: 1px solid #e2eaf2;
+  border-radius: 2px;
+  padding: .2mm 1.2mm;
+}
+.doc-content pre {
+  background: #f5f8fb;
+  border: 1px solid #dce6f0;
+  border-radius: 4px;
+  padding: 3.2mm 4mm;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.doc-content pre code { background: transparent; border: 0; padding: 0; font-size: 8.2pt; line-height: 1.55; }
+.doc-content table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 3mm 0 4mm;
+  font-size: 8.8pt;
+  line-height: 1.55;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.doc-content th, .doc-content td {
+  border: 1px solid #dbe5ef;
+  padding: 1.8mm 2.2mm;
+  text-align: left;
+  vertical-align: top;
+}
+.doc-content th { background: #edf6f4; color: #174a45; font-weight: 650; }
+.doc-content tr:nth-child(even) td { background: #fbfcfe; }
+.doc-content blockquote {
+  margin: 3mm 0;
+  padding: 3mm 4mm;
+  border-left: 3px solid #6ea8ff;
+  background: #f1f7ff;
+  color: #3b5269;
+}
+.doc-content blockquote p { margin: 0; }
+.doc-content hr {
+  border: 0;
+  border-top: 1px solid #dce6f0;
+  margin: 7mm 0;
+}
+.doc-content img { display: block; max-width: 100%; }
+.figure {
+  margin: 4mm 0 6mm;
+  padding: 3mm;
+  border: 1px solid #dce6f0;
+  border-radius: 5px;
+  background: #f7fafc;
+  text-align: center;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.figure img { max-height: 155mm; width: auto; max-width: 100%; margin: 0 auto; border-radius: 3px; }
+.figure--mobile img { max-height: 150mm; width: auto; }
+.figure .caption { margin-top: 2mm; color: #66798e; font-size: 8.2pt; }
+.doc-end {
+  margin-top: 14mm;
+  padding-top: 4mm;
+  border-top: 1px solid #dce6f0;
+  color: #7b8ca0;
+  font-size: 8.5pt;
+  letter-spacing: .08em;
+  text-align: center;
+}
+@media print {
+  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .doc-content h1 { break-before: page; }
+  .figure, table, pre, blockquote { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+
+<section class="cover">
+  <div class="cover-band"></div>
+  <div class="cover-inner">
+    <div class="cover-logo"><span></span><span></span><span></span></div>
+    <div class="cover-kicker">HOMEPORT / NAS MONITOR</div>
+    <h1>NAS 状态中心</h1>
+    <h2>使用与部署说明</h2>
+    <p class="cover-lead">温度 · ZFS · SMART · 供电 · 阵列 · 网络 · Docker</p>
+    <div class="cover-meta">
+      <div><span>版本</span><strong>v1.2.5</strong></div>
+      <div><span>日期</span><strong>2026-12-09</strong></div>
+      <div><span>适用</span><strong>Debian 12 / 13</strong></div>
+    </div>
+    <div class="cover-note">内部部署文档 · 只读监控 · 最小权限</div>
+  </div>
+</section>
+
+<section class="toc-page">
+  <h2>目录</h2>
+  <div class="toc"><div class="toc">
+<ul>
+<li><a href="#_1">文档信息</a></li>
+<li><a href="#1">1. 项目概述</a></li>
+<li><a href="#2">2. 界面说明</a><ul>
+<li><a href="#21">2.1 桌面端</a></li>
+<li><a href="#22">2.2 手机端</a></li>
+<li><a href="#23">2.3 页面区域</a></li>
+</ul>
+</li>
+<li><a href="#3">3. 监控项与数据来源</a></li>
+<li><a href="#4">4. 告警与健康判定</a><ul>
+<li><a href="#41">4.1 严重程度</a></li>
+<li><a href="#42-smart">4.2 SMART 重点规则</a></li>
+<li><a href="#43">4.3 其他阈值</a></li>
+</ul>
+</li>
+<li><a href="#5">5. 系统架构</a></li>
+<li><a href="#6">6. 部署</a><ul>
+<li><a href="#61">6.1 环境要求</a></li>
+<li><a href="#62">6.2 安装</a></li>
+<li><a href="#63">6.3 验证</a></li>
+<li><a href="#64">6.4 升级</a></li>
+</ul>
+</li>
+<li><a href="#7">7. 账户与权限</a><ul>
+<li><a href="#71">7.1 专用账户</a></li>
+<li><a href="#72">7.2 能力集</a></li>
+<li><a href="#73">7.3 设备白名单</a></li>
+<li><a href="#74-docker">7.4 Docker 只读代理</a></li>
+</ul>
+</li>
+<li><a href="#8">8. 目标环境网络与硬件</a><ul>
+<li><a href="#81">8.1 推荐拓扑</a></li>
+<li><a href="#82">8.2 驱动与兼容性</a></li>
+<li><a href="#83-ipmi-tailscale">8.3 IPMI 与 Tailscale</a></li>
+</ul>
+</li>
+<li><a href="#9">9. 运维</a><ul>
+<li><a href="#91">9.1 常用命令</a></li>
+<li><a href="#92">9.2 运行参数</a></li>
+<li><a href="#93">9.3 配置与排查</a></li>
+</ul>
+</li>
+<li><a href="#10">10. 故障排查</a><ul>
+<li><a href="#101-smart">10.1 SMART 显示“不可用”</a></li>
+<li><a href="#102">10.2 没有温度 / 电压 / 内存温度</a></li>
+<li><a href="#103">10.3 没有显卡数据</a></li>
+<li><a href="#104">10.4 没有光模块数据</a></li>
+<li><a href="#105-docker">10.5 Docker 容器不显示 / 权限被拒绝</a></li>
+<li><a href="#106">10.6 页面显示演示数据</a></li>
+</ul>
+</li>
+<li><a href="#11-api">11. API 与安全</a><ul>
+<li><a href="#111-api">11.1 API</a></li>
+<li><a href="#112">11.2 安全建议</a></li>
+</ul>
+</li>
+<li><a href="#12">12. 部署验收清单</a></li>
+<li><a href="#13">13. 版本记录</a></li>
+</ul>
+</div>
+</div>
+</section>
+<main class="doc-content">
+<h1 id="_1">文档信息</h1>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文档名称</td>
+<td>HOMEPORT NAS 状态中心使用与部署说明</td>
+</tr>
+<tr>
+<td>适用版本</td>
+<td>v1.2.5</td>
+</tr>
+<tr>
+<td>更新日期</td>
+<td>2026-12-07</td>
+</tr>
+<tr>
+<td>适用系统</td>
+<td>Debian 12（bookworm）/ Debian 13（trixie）</td>
+</tr>
+<tr>
+<td>适用场景</td>
+<td>自建 NAS、All-in-One、家庭实验室</td>
+</tr>
+<tr>
+<td>访问方式</td>
+<td>内网 Web、Tailscale 内网访问</td>
+</tr>
+<tr>
+<td>监控模式</td>
+<td>只读采集，无写入、无远程执行接口</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>说明</strong>：当前测试机（Celeron 1037U、DDR3 非 ECC）的硬件配置与最终目标环境不同。测试机主要用于验证页面、SMART、服务账户、Docker 代理和降级逻辑；RECC 内存温度、主板电压、NVIDIA 独显、25G 光模块等模块需要在目标硬件上按实际驱动验证。</p>
+</blockquote>
+<hr />
+<h1 id="1">1. 项目概述</h1>
+<p>HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内存、温度、ZFS、SMART、供电、阵列、网络、Docker 和机器配置集中在一页。</p>
+<p>设计目标：</p>
+<ul>
+<li>单页查看 NAS 关键状态，桌面和手机均可读</li>
+<li>真实采集，缺数据时明确显示“—/不可用”，不编造数值</li>
+<li>只读、最小权限，不提供开关机、删除、执行命令等写接口</li>
+<li>无前端构建步骤、无 CDN、无云服务依赖</li>
+<li>演示模式可在没有后端时预览全部模块</li>
+<li>浅色/深色主题，自动刷新，日期时间每秒更新</li>
+</ul>
+<p>核心监控：</p>
+<ul>
+<li>CPU / 内存 / 负载 / 频率 / 每核心使用率</li>
+<li>CPU、GPU、HDD、NVMe、RECC 内存、主板温度</li>
+<li>主板 +3.3V / +5V / +12V / Vcore 电压</li>
+<li>CPU RAPL 封装功耗、GPU 功耗与占用、NVIDIA 编解码占用</li>
+<li>ZFS 池健康、容量、Scrub、数据集、ARC 命中率</li>
+<li>每块硬盘的 SMART 关键属性、温度、通电时间、备用空间、历史记录</li>
+<li>mdadm RAID 健康、成员数、重建进度、SSD 寿命</li>
+<li>25G 链路速率、光模块温度、TX/RX 光功率</li>
+<li>Docker 容器列表与运行状态</li>
+<li>网络吞吐、服务状态、UPS、运行时间、机器配置</li>
+</ul>
+<p>整机墙上总功耗没有实现；页面只显示 CPU、GPU 等局部功耗。</p>
+<hr />
+<h1 id="2">2. 界面说明</h1>
+<h2 id="21">2.1 桌面端</h2>
+<div class="figure">
+  <img src="preview-desktop-top.png" alt="桌面端预览">
+  <div class="caption">桌面端首屏：宽屏信息密度较高，适合长期打开</div>
+</div>
+
+<h2 id="22">2.2 手机端</h2>
+<div class="figure figure--mobile">
+  <img src="preview-mobile-top.png" alt="手机端预览">
+  <div class="caption">手机端首屏：单列布局，硬盘详情可展开</div>
+</div>
+
+<h2 id="23">2.3 页面区域</h2>
+<table>
+<thead>
+<tr>
+<th>区域</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>顶栏</td>
+<td>日期、时间（每秒更新）、时区、主机名、刷新、主题切换</td>
+</tr>
+<tr>
+<td>总览</td>
+<td>CPU、内存、ZFS ARC 命中率、最高温度</td>
+</tr>
+<tr>
+<td>告警</td>
+<td>按严重程度排序的 SMART、ZFS、温度、电压、阵列、光模块告警</td>
+</tr>
+<tr>
+<td>处理器与内存</td>
+<td>环形仪表、功耗、负载均值、频率、进程、交换空间、每核心负载、趋势图</td>
+</tr>
+<tr>
+<td>机器配置</td>
+<td>CPU、显卡、内存、主板、Debian、内核、ZFS、网卡、电压</td>
+</tr>
+<tr>
+<td>ZFS 存储池</td>
+<td>健康、容量、碎片率、去重比、数据校验、数据集、ARC</td>
+</tr>
+<tr>
+<td>温度与散热</td>
+<td>CPU / 独立显卡 / NVMe / RECC / 主板温度、风扇、UPS；硬盘温度只在硬盘详情</td>
+</tr>
+<tr>
+<td>硬盘健康</td>
+<td>每块盘的 SMART 状态；点击展开关键属性、历史记录</td>
+</tr>
+<tr>
+<td>网络与服务</td>
+<td>速率、光模块、mdadm、系统服务、Docker 容器</td>
+</tr>
+</tbody>
+</table>
+<p>硬盘温度仍保留在“硬盘健康”详情和温度告警中；温度与散热卡片不再重复显示“硬盘最高”。</p>
+<hr />
+<h1 id="3">3. 监控项与数据来源</h1>
+<table>
+<thead>
+<tr>
+<th>监控项</th>
+<th>数据来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CPU / 内存 / 负载 / 运行时间</td>
+<td><code>/proc/stat</code>、<code>/proc/meminfo</code>、<code>/proc/loadavg</code>、<code>/proc/uptime</code></td>
+</tr>
+<tr>
+<td>CPU 频率 / 核心</td>
+<td><code>/sys/devices/system/cpu</code></td>
+</tr>
+<tr>
+<td>CPU / GPU / 主板温度</td>
+<td><code>/sys/class/hwmon</code></td>
+</tr>
+<tr>
+<td>RECC 内存温度</td>
+<td><code>jc42</code> / <code>spd5118</code> 每条内存对应的 hwmon</td>
+</tr>
+<tr>
+<td>主板电压</td>
+<td>hwmon <code>in*_input</code>（nct6775、it87 等）</td>
+</tr>
+<tr>
+<td>CPU 封装功耗</td>
+<td><code>/sys/class/powercap/intel-rapl:0/energy_uj</code></td>
+</tr>
+<tr>
+<td>GPU</td>
+<td><code>nvidia-smi</code>，或 AMD / Intel DRM、hwmon</td>
+</tr>
+<tr>
+<td>ZFS 池容量 / 健康</td>
+<td><code>zpool list</code></td>
+</tr>
+<tr>
+<td>ZFS 数据校验 / 错误</td>
+<td><code>zpool status -P</code></td>
+</tr>
+<tr>
+<td>ZFS 数据集</td>
+<td><code>zfs list -Hp</code></td>
+</tr>
+<tr>
+<td>ARC 命中率</td>
+<td><code>/proc/spl/kstat/zfs/arcstats</code></td>
+</tr>
+<tr>
+<td>硬盘列表</td>
+<td><code>lsblk -J -b</code></td>
+</tr>
+<tr>
+<td>SMART</td>
+<td><code>smartctl -a -j</code>，自动尝试 <code>-d sat</code> 等透传类型</td>
+</tr>
+<tr>
+<td>mdadm</td>
+<td><code>/proc/mdstat</code>、<code>/sys/block/md*/md</code></td>
+</tr>
+<tr>
+<td>网络吞吐 / 链路</td>
+<td><code>/proc/net/route</code>、<code>/sys/class/net</code>、<code>ip -j addr</code></td>
+</tr>
+<tr>
+<td>光模块</td>
+<td><code>ethtool -m &lt;iface&gt;</code></td>
+</tr>
+<tr>
+<td>服务</td>
+<td><code>systemctl show</code></td>
+</tr>
+<tr>
+<td>Docker</td>
+<td>本机只读 Docker 代理 <code>GET /containers/json?all=1</code></td>
+</tr>
+<tr>
+<td>UPS</td>
+<td><code>apcaccess status</code></td>
+</tr>
+<tr>
+<td>机器配置</td>
+<td><code>/etc/os-release</code>、DMI、<code>dmidecode</code></td>
+</tr>
+</tbody>
+</table>
+<p>所有外部命令使用固定参数数组执行，不经过 shell。</p>
+<hr />
+<h1 id="4">4. 告警与健康判定</h1>
+<h2 id="41">4.1 严重程度</h2>
+<table>
+<thead>
+<tr>
+<th>级别</th>
+<th>展示</th>
+<th>典型场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>严重</td>
+<td>红色</td>
+<td>SMART 整体失败、NVMe 0E 非 0、RAID 故障、ZFS FAULTED、温度严重超限</td>
+</tr>
+<tr>
+<td>警告</td>
+<td>黄色</td>
+<td>坏道、备用空间下降、RAID 降级、容量偏高、电压偏离</td>
+</tr>
+<tr>
+<td>提示</td>
+<td>蓝色</td>
+<td>未检测到某类传感器、Docker 接口未配置等</td>
+</tr>
+<tr>
+<td>正常</td>
+<td>绿色</td>
+<td>没有警告或严重项</td>
+</tr>
+</tbody>
+</table>
+<h2 id="42-smart">4.2 SMART 重点规则</h2>
+<p>只把真正影响数据安全的项目计入健康判定：</p>
+<table>
+<thead>
+<tr>
+<th>类别</th>
+<th>项目</th>
+<th>规则</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ATA 坏道</td>
+<td><code>05</code>、<code>C5</code>、<code>C6</code>、<code>A0</code>、<code>B8</code>、<code>BB</code></td>
+<td>原始值非 0 时告警</td>
+</tr>
+<tr>
+<td>NVMe 坏块</td>
+<td><code>0E</code> Media and Data Integrity Errors</td>
+<td>非 0 时按严重异常处理</td>
+</tr>
+<tr>
+<td>NVMe 备用空间</td>
+<td><code>03</code> Available Spare</td>
+<td>低于阈值或单次下降 ≥ 5% 时告警</td>
+</tr>
+<tr>
+<td>NVMe 寿命</td>
+<td><code>05</code> Percentage Used</td>
+<td>≥ 90% 告警，≥ 100% 严重</td>
+</tr>
+<tr>
+<td>SATA SSD 寿命</td>
+<td><code>E7</code>、<code>E9</code></td>
+<td>剩余寿命偏低时告警</td>
+</tr>
+<tr>
+<td>整体健康</td>
+<td>SMART overall-health</td>
+<td>FAILED 时严重告警</td>
+</tr>
+</tbody>
+</table>
+<p>以下项目只作为<strong>历史记录</strong>展示，不改变健康状态：</p>
+<ul>
+<li><code>C4</code> 重分配事件数</li>
+<li><code>C7</code> 接口 CRC 错误数</li>
+<li>ATA / NVMe 错误日志条数</li>
+<li>异常断电次数</li>
+</ul>
+<p>SMART 编号以两位十六进制显示，例如 <code>05</code>、<code>0E</code>、<code>B8</code>、<code>C5</code>、<code>C7</code>。</p>
+<p>当 <code>smartctl</code> 返回空数据时，页面会显示“SMART 数据不可用”和具体原因，不会显示绿色的“未发现异常”。采集器会尝试 <code>-d sat</code>、<code>usbjmicron</code>、<code>usbsunplus</code> 等透传类型。</p>
+<h2 id="43">4.3 其他阈值</h2>
+<ul>
+<li>CPU / GPU：80°C 警告，90°C 严重</li>
+<li>HDD：46°C 警告，53°C 严重</li>
+<li>NVMe：70°C 警告，80°C 严重</li>
+<li>RECC 内存：80°C 警告，85°C 严重</li>
+<li>光模块：65°C 警告，75°C 严重；RX 低于 -14 dBm 警告，低于 -18 dBm 严重</li>
+<li>主板电压：偏离标称值 5% 警告，10% 严重</li>
+<li>内存占用：90% 警告，95% 严重</li>
+<li>ZFS 容量：85% 警告，95% 严重</li>
+<li>ZFS 池：非 ONLINE 告警；Scrub 有错误告警</li>
+<li>mdadm：DEGRADED 警告，FAILED 严重</li>
+<li>UPS：切换电池供电时警告</li>
+</ul>
+<hr />
+<h1 id="5">5. 系统架构</h1>
+<pre><code class="language-text">浏览器（桌面 / 手机 / Tailscale）
+        │ HTTP :8090
+        ▼
+Python 采集器 + 静态 Web 服务
+  ├─ /proc /sys /sysfs
+  ├─ smartctl / zpool / zfs / lsblk
+  ├─ nvidia-smi / ethtool / sensors
+  ├─ systemctl / apcaccess
+  └─ GET 127.0.0.1:2377（Docker 只读代理）
+                          │
+                          ▼
+                    /var/run/docker.sock
+</code></pre>
+<ul>
+<li>前端每 5 秒拉取一次 <code>/api/status</code></li>
+<li>快速指标 5 秒刷新；SMART、ZFS 详情、服务等慢指标默认 30 秒</li>
+<li>趋势历史保留约 5 分钟</li>
+<li>采集器只读，不提供写入接口</li>
+<li>Docker 代理以 <code>homeport-docker</code> 账户运行，只监听 127.0.0.1，只转发容器列表</li>
+<li>Docker socket 通过 ACL 授权给 <code>homeport-docker</code>，不使用 <code>docker</code> 组</li>
+</ul>
+<hr />
+<h1 id="6">6. 部署</h1>
+<h2 id="61">6.1 环境要求</h2>
+<ul>
+<li>Debian 12 或 Debian 13，x86_64</li>
+<li>Python 3.11+</li>
+<li>systemd</li>
+<li>可选：<code>smartmontools</code>、<code>lm-sensors</code>、<code>ethtool</code>、<code>dmidecode</code>、<code>nvme-cli</code>、<code>apcupsd</code></li>
+<li>可选：ZFS、NVIDIA 驱动、Docker</li>
+<li>Docker 代理非 root 方案需要 <code>acl</code>（提供 <code>setfacl</code>）</li>
+</ul>
+<p>安装依赖：</p>
+<pre><code class="language-bash">sudo apt update
+sudo apt install -y python3 smartmontools lm-sensors iproute2 util-linux dmidecode ethtool acl curl
+</code></pre>
+<p>ZFS 在 Debian 通常来自 <code>contrib</code>，需要启用 <code>contrib</code> 后安装 <code>zfsutils-linux</code> 和对应内核 headers。NVIDIA 驱动来自 <code>non-free</code> / <code>non-free-firmware</code>。</p>
+<h2 id="62">6.2 安装</h2>
+<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
+cd nas-monitor
+# 普通 SATA / ZFS 机器：
+sudo env INSTALL_DEPS=1 ./install.sh
+# 有 NVMe 且需要 NVMe SMART：
+sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
+</code></pre>
+<p><code>install.sh</code> 会：</p>
+<ul>
+<li>创建不可登录系统账户 <code>homeport</code> 和 Docker 代理账户 <code>homeport-docker</code></li>
+<li>安装静态文件到 <code>/opt/nas-monitor</code></li>
+<li>设置 <code>root:root</code> 和只读权限</li>
+<li>安装 <code>nas-monitor.service</code>、<code>homeport-docker-acl.service</code>、<code>homeport-docker-proxy.service</code></li>
+<li>检测 Docker socket 后给代理账户加 socket ACL，并启动只读代理</li>
+<li>设置能力集、设备白名单和 systemd 沙箱</li>
+<li>默认不授予 <code>CAP_SYS_ADMIN</code>、不开放 <code>/dev/mem</code>、磁盘设备只给读权限</li>
+<li>设置 <code>INSTALL_DOCKER_PROXY=0</code> 可完全跳过 Docker 代理</li>
+<li>有 NVMe 且需要 NVMe SMART 时，使用 <code>INSTALL_NVME_SMART=1</code> 生成能力 drop-in</li>
+<li>校验 <code>NAS_MONITOR_DIR</code>：拒绝相对路径、<code>&amp;</code>、<code>|</code>、反斜杠、空白和源码目录内部的路径</li>
+<li>部署后显式检查 Docker socket ACL；未生效会打印警告，不再静默继续</li>
+</ul>
+<h2 id="63">6.3 验证</h2>
+<pre><code class="language-bash">systemctl status nas-monitor --no-pager
+systemctl status homeport-docker-acl --no-pager
+systemctl status homeport-docker-proxy --no-pager
+systemctl show homeport-docker-proxy -p User -p Group -p CapabilityBoundingSet
+systemctl show nas-monitor -p CapabilityBoundingSet -p AmbientCapabilities -p DeviceAllow
+getfacl -p /run/docker.sock
+curl --noproxy "*" -s http://127.0.0.1:8090/api/health
+</code></pre>
+<p>浏览器打开：</p>
+<pre><code class="language-text">http://&lt;NAS-IP&gt;:8090/
+</code></pre>
+<p>演示模式：</p>
+<pre><code class="language-text">http://&lt;NAS-IP&gt;:8090/?demo=1
+</code></pre>
+<h2 id="64">6.4 升级</h2>
+<pre><code class="language-bash">cd nas-monitor
+sudo ./install.sh
+</code></pre>
+<p>不要只覆盖文件：v1.2.5 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
+<hr />
+<h1 id="7">7. 账户与权限</h1>
+<h2 id="71">7.1 专用账户</h2>
+<pre><code class="language-text">homeport:x:987:981:HOMEPORT NAS Monitor:/nonexistent:/usr/sbin/nologin
+homeport-docker:x:986:980:HOMEPORT Docker read-only proxy:/nonexistent:/usr/sbin/nologin
+</code></pre>
+<p>两个账户共同点：</p>
+<ul>
+<li>系统账户，无家目录</li>
+<li>shell 为 <code>/usr/sbin/nologin</code></li>
+<li>密码锁定</li>
+<li>不加入 <code>docker</code>、<code>disk</code> 等高危组</li>
+</ul>
+<p>差异：</p>
+<ul>
+<li><code>homeport</code> 仅在组存在时加入 <code>video</code> / <code>render</code>，用于读取 GPU 设备</li>
+<li><code>homeport-docker</code> 不加入任何附加组；只通过 <code>/run/docker.sock</code> 的 ACL 访问 Docker</li>
+</ul>
+<p><code>docker</code> 组等价于 root。安装脚本会主动移除两个账户上遗留的 <code>docker</code> 组成员身份。</p>
+<h2 id="72">7.2 能力集</h2>
+<table>
+<thead>
+<tr>
+<th>能力</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CAP_SYS_RAWIO</code></td>
+<td>SATA SMART、部分硬件访问</td>
+</tr>
+<tr>
+<td><code>CAP_DAC_READ_SEARCH</code></td>
+<td>读取 DMI、RAPL、i2c/hwmon 等 root-only 文件</td>
+</tr>
+<tr>
+<td><code>CAP_NET_ADMIN</code></td>
+<td><code>ethtool -m</code> 光模块诊断</td>
+</tr>
+</tbody>
+</table>
+<p>默认<strong>不授予</strong> <code>CAP_SYS_ADMIN</code>。NVMe SMART 管理命令通常需要它，安装时使用 <code>INSTALL_NVME_SMART=1</code>，由 drop-in <code>10-nvme-smart.conf</code> 单独加回。没有 NVMe 的机器不要开启。</p>
+<h2 id="73">7.3 设备白名单</h2>
+<p>systemd 的设备节点路径<strong>不支持通配符</strong>，所以使用设备组：</p>
+<pre><code class="language-text">DevicePolicy=closed
+DeviceAllow=char-sg* rw
+DeviceAllow=char-bsg* rw
+DeviceAllow=char-i2c* rw
+DeviceAllow=char-nvidia* rw
+DeviceAllow=char-drm* rw
+DeviceAllow=block-sd* r
+DeviceAllow=block-blkext* r
+DeviceAllow=block-md* r
+DeviceAllow=block-device-mapper* r
+DeviceAllow=/dev/zfs rw
+</code></pre>
+<ul>
+<li>不再开放 <code>/dev/mem</code>；Debian 12 的 dmidecode 3.4 会读 <code>/sys/firmware/dmi/tables/DMI</code>，实测内存信息正常。</li>
+<li><code>block-sd*</code> / <code>block-blkext*</code> 只给 <code>r</code>；监控只执行 <code>smartctl -a</code> 等只读命令。</li>
+<li><code>/dev/zfs</code> <strong>必须保留 <code>rw</code></strong>：libzfs 初始化会以读写方式打开，改成 <code>r</code> 会直接报 <code>Failed to initialize the libzfs library</code>。监控自身只执行 <code>zpool status</code> / <code>zfs list</code> 等只读操作。</li>
+</ul>
+<h2 id="74-docker">7.4 Docker 只读代理</h2>
+<p>监控账户和 Docker 代理账户都不加入 <code>docker</code> 组。v1.2.2 起代理以独立的 <code>homeport-docker</code> 账户运行：</p>
+<ul>
+<li><code>homeport-docker-acl.service</code> 给 <code>/run/docker.sock</code> 增加 <code>u:homeport-docker:rw</code> ACL</li>
+<li><code>homeport-docker-proxy.service</code> 以 <code>homeport-docker</code> 身份运行，<code>CapabilityBoundingSet</code> 为空</li>
+<li>只监听 <code>127.0.0.1:2377</code></li>
+<li>只允许 <code>GET /containers/json?all=1</code></li>
+<li>只返回容器名称和状态</li>
+<li>拒绝 start / stop / exec / logs 等路径</li>
+</ul>
+<p>ACL 在 Docker 重启后可能丢失，因此 ACL 服务设置了 <code>PartOf=docker.service</code>，并同时被 <code>docker.service</code> 拉起；正常重启 Docker 会自动重新授权。如果手动替换了 socket，执行：</p>
+<pre><code class="language-bash">sudo systemctl restart homeport-docker-acl
+</code></pre>
+<p><strong>安全边界说明</strong>：能访问 Docker socket 仍等价于 Docker root。非 root 代理解决的是“代理进程不是 UID 0”，减少 Docker 之外的文件读取和信号权限；它不能阻止代理被利用后通过 Docker API 挂载宿主机。最彻底的做法是不启用 Docker 监控（<code>INSTALL_DOCKER_PROXY=0</code>）。</p>
+<p>不需要 Docker 监控时：</p>
+<pre><code class="language-bash">sudo env INSTALL_DOCKER_PROXY=0 ./install.sh
+# 或
+sudo systemctl disable --now homeport-docker-proxy homeport-docker-acl
+</code></pre>
+<hr />
+<h1 id="8">8. 目标环境网络与硬件</h1>
+<h2 id="81">8.1 推荐拓扑</h2>
+<pre><code class="language-text">25G 单口 ── 主力机直连（独立子网，无默认网关）
+板载 10G 口 1 ── 交换机 / br0 / 默认路由 / Docker / VM
+板载 10G 口 2 ── 备用或 LACP
+IPMI 管理口 ── 独立管理 VLAN
+1G 口 ── 冷备，配置保留
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>网络</th>
+<th>地址示例</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>25G 直连</td>
+<td><code>10.25.0.1/30</code></td>
+<td>不配 gateway；主力机 <code>10.25.0.2/30</code></td>
+</tr>
+<tr>
+<td>10G 上联</td>
+<td><code>192.168.101.100/24</code></td>
+<td>默认路由、Docker、VM、Tailscale 业务</td>
+</tr>
+<tr>
+<td>管理网</td>
+<td><code>192.168.99.10/24</code></td>
+<td>IPMI；不暴露公网</td>
+</tr>
+<tr>
+<td>1G 救援</td>
+<td>独立管理网段</td>
+<td>平时不插线，保留配置</td>
+</tr>
+</tbody>
+</table>
+<h2 id="82">8.2 驱动与兼容性</h2>
+<ul>
+<li>CX4121A：Mellanox ConnectX-4 Lx，<code>mlx5_core</code> 内核驱动，无需 OFED</li>
+<li>25G 单口卡：ConnectX-4 Lx 单口 SFP28，PCIe 3.0 x8</li>
+<li>板载 10G：确认 SFP+ 控制器和模块兼容，Debian 一般使用 <code>ixgbe</code></li>
+<li>P400：Pascal 架构，确认 Debian 13 当前 NVIDIA 驱动分支仍支持；如主线已停止支持 Pascal，锁定 535/550 分支</li>
+<li>25G 直连不建议加入 Tailscale 或网桥；主力机只加直连路由</li>
+<li>10G 上联用于 Docker/VM 桥接和远程业务访问</li>
+</ul>
+<h2 id="83-ipmi-tailscale">8.3 IPMI 与 Tailscale</h2>
+<ul>
+<li>IPMI 放在独立管理 VLAN</li>
+<li>Tailscale 子网路由器不要只放在 NAS 上，否则 NAS 故障时 IPMI 也会失联</li>
+<li>建议在管理 VLAN 放一个常开的 N100/树莓派，advertise <code>192.168.99.0/24</code></li>
+<li>Headscale / DERP 中继放在 NAS 之外</li>
+<li>不做公网端口映射；远程通过 Tailscale 访问</li>
+</ul>
+<hr />
+<h1 id="9">9. 运维</h1>
+<h2 id="91">9.1 常用命令</h2>
+<pre><code class="language-bash">systemctl status nas-monitor --no-pager
+journalctl -u nas-monitor -f
+systemctl restart nas-monitor
+curl -s http://127.0.0.1:8090/api/status | python3 -m json.tool | head
+systemctl status homeport-docker-acl --no-pager
+systemctl status homeport-docker-proxy --no-pager
+getfacl -p /run/docker.sock
+</code></pre>
+<h2 id="92">9.2 运行参数</h2>
+<pre><code class="language-bash">sudo python3 server/nas_monitor.py \
+  --host 0.0.0.0 \
+  --port 8090 \
+  --interval 5 \
+  --smart-interval 30
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--host</code></td>
+<td><code>0.0.0.0</code></td>
+<td>监听地址</td>
+</tr>
+<tr>
+<td><code>--port</code></td>
+<td><code>8090</code></td>
+<td>监听端口</td>
+</tr>
+<tr>
+<td><code>--interval</code></td>
+<td><code>5</code></td>
+<td>CPU/内存/温度/网络刷新秒数</td>
+</tr>
+<tr>
+<td><code>--smart-interval</code></td>
+<td><code>30</code></td>
+<td>SMART/ZFS 详情/服务刷新秒数</td>
+</tr>
+</tbody>
+</table>
+<h2 id="93">9.3 配置与排查</h2>
+<ul>
+<li>服务单元：<code>/etc/systemd/system/nas-monitor.service</code></li>
+<li>Docker ACL 单元：<code>/etc/systemd/system/homeport-docker-acl.service</code></li>
+<li>Docker 代理单元：<code>/etc/systemd/system/homeport-docker-proxy.service</code></li>
+<li>项目目录：<code>/opt/nas-monitor</code></li>
+<li>服务账户：<code>homeport</code></li>
+<li>Docker 代理账户：<code>homeport-docker</code></li>
+<li>Docker socket：<code>/run/docker.sock</code>（默认；ACL 授权给 <code>homeport-docker</code>）</li>
+<li>前端资源带版本号，升级后刷新即可，不需要清缓存</li>
+</ul>
+<hr />
+<h1 id="10">10. 故障排查</h1>
+<h2 id="101-smart">10.1 SMART 显示“不可用”</h2>
+<ol>
+<li>先用 root 确认硬件本身能读：</li>
+</ol>
+<pre><code class="language-bash">sudo smartctl -a /dev/sda
+sudo smartctl -a -j /dev/sda
+</code></pre>
+<ol start="2">
+<li>检查服务权限和设备白名单：</li>
+</ol>
+<pre><code class="language-bash">systemctl show nas-monitor -p User -p AmbientCapabilities -p DevicePolicy -p DeviceAllow
+</code></pre>
+<ol start="3">
+<li>
+<p>确认 <code>DeviceAllow</code> 使用设备组，而不是 <code>/dev/sd*</code> 这种路径通配符。systemd 的设备节点路径不支持通配符，错误配置会导致 <code>smartctl</code> 返回 <code>Operation not permitted</code>。</p>
+</li>
+<li>
+<p>若设备通过 USB/RAID 控制器，尝试 <code>-d sat</code>、<code>-d usbjmicron</code> 等；采集器会自动尝试。</p>
+</li>
+</ol>
+<h2 id="102">10.2 没有温度 / 电压 / 内存温度</h2>
+<pre><code class="language-bash">sudo apt install lm-sensors
+sudo sensors-detect
+sensors
+</code></pre>
+<ul>
+<li>CPU：<code>coretemp</code> / <code>k10temp</code></li>
+<li>主板：<code>nct6775</code> / <code>it87</code></li>
+<li>RECC 内存：<code>jc42</code> / <code>spd5118</code></li>
+<li>硬盘：<code>drivetemp</code> 或 SMART</li>
+</ul>
+<p>驱动不暴露对应 hwmon 时，页面显示“—”或隐藏区块是正常降级。</p>
+<h2 id="103">10.3 没有显卡数据</h2>
+<pre><code class="language-bash">nvidia-smi
+lspci -nn | grep -Ei 'vga|3d|display'
+</code></pre>
+<ul>
+<li>NVIDIA：确认 proprietary 驱动和 <code>nvidia-smi</code></li>
+<li>AMD：<code>amdgpu</code> / hwmon</li>
+<li>Intel：<code>xe</code> / <code>i915</code> / hwmon</li>
+<li>AMD / Intel 没有统一编码器占用接口时，编解码显示“—”</li>
+</ul>
+<h2 id="104">10.4 没有光模块数据</h2>
+<pre><code class="language-bash">sudo ethtool &lt;iface&gt;
+sudo ethtool -m &lt;iface&gt;
+</code></pre>
+<p>需要网卡驱动、模块和交换机支持；25G 口接 10G 交换机时确认模块和端口都支持 10G。</p>
+<h2 id="105-docker">10.5 Docker 容器不显示 / 权限被拒绝</h2>
+<pre><code class="language-bash">id homeport-docker
+systemctl status homeport-docker-acl --no-pager
+systemctl status homeport-docker-proxy --no-pager
+getfacl -p /run/docker.sock
+journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
+</code></pre>
+<p>常见原因：</p>
+<ul>
+<li>缺少 <code>setfacl</code>：<code>sudo apt install -y acl</code>，再重启 ACL 服务</li>
+<li>Docker 重启后 socket 被重建、ACL 丢失：<code>sudo systemctl restart homeport-docker-acl</code></li>
+<li>代理账户被误加入 <code>docker</code> 组：<code>id -nG homeport-docker</code> 检查并移除</li>
+<li>安装时没有 Docker socket，后来才装 Docker：重新运行 <code>sudo ./install.sh</code></li>
+<li>不需要 Docker 监控：<code>INSTALL_DOCKER_PROXY=0</code> 或禁用两个 Docker 单元</li>
+</ul>
+<h2 id="106">10.6 页面显示演示数据</h2>
+<ul>
+<li>检查采集器：<code>systemctl status nas-monitor</code></li>
+<li>检查端口：<code>ss -lntp | grep 8090</code></li>
+<li>检查 <code>/api/status</code></li>
+<li>检查反向代理是否转发 <code>/api/status</code></li>
+</ul>
+<hr />
+<h1 id="11-api">11. API 与安全</h1>
+<h2 id="111-api">11.1 API</h2>
+<ul>
+<li><code>GET /api/status</code>：完整状态 JSON</li>
+<li><code>GET /api/health</code>：采集器健康状态</li>
+</ul>
+<p>API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。</p>
+<h2 id="112">11.2 安全建议</h2>
+<ul>
+<li>仅内网或 Tailscale 访问</li>
+<li>不将 8090、SSH、SMB 直接映射到公网</li>
+<li>Docker 代理使用独立账户 + socket ACL，不加入 <code>docker</code> 组；不需要 Docker 监控时直接禁用代理</li>
+<li>IPMI 放入独立管理 VLAN，不暴露公网</li>
+<li>修改 IPMI 默认密码，关闭未使用服务</li>
+<li>定期更新 Debian、驱动和固件</li>
+<li>默认不授予 <code>CAP_SYS_ADMIN</code>、不开放 <code>/dev/mem</code>；磁盘设备只读；<code>/dev/zfs</code> 因 libzfs 限制保留 <code>rw</code>，监控只执行只读 ZFS 命令</li>
+<li>分享截图前注意主机名、IP、序列号等敏感信息</li>
+</ul>
+<hr />
+<h1 id="12">12. 部署验收清单</h1>
+<ul>
+<li>[ ] <code>systemctl is-active nas-monitor</code> 为 active</li>
+<li>[ ] <code>id homeport</code> 显示 nologin、无家目录、密码锁定</li>
+<li>[ ] <code>id homeport-docker</code> 显示 nologin、无家目录、密码锁定，且不在 <code>docker</code> 组</li>
+<li>[ ] <code>systemctl is-active homeport-docker-acl</code> 为 active（启用 Docker 监控时）</li>
+<li>[ ] <code>getfacl /run/docker.sock</code> 能看到 <code>user:homeport-docker:rw-</code></li>
+<li>[ ] <code>systemctl show homeport-docker-proxy -p User</code> 为 <code>homeport-docker</code></li>
+<li>[ ] 默认没有 <code>CAP_SYS_ADMIN</code>，<code>DeviceAllow</code> 不含 <code>char-mem</code>，<code>block-sd*</code> / <code>block-blkext*</code> 为 <code>r</code></li>
+<li>[ ] 有 NVMe 且开启 <code>INSTALL_NVME_SMART=1</code> 时，drop-in 中存在 <code>CAP_SYS_ADMIN</code></li>
+<li>[ ] <code>curl --noproxy "*" /api/health</code> 返回 ok</li>
+<li>[ ] 页面能打开，日期时间正常走动</li>
+<li>[ ] CPU / 内存 / 温度有真实数据</li>
+<li>[ ] SMART 全部目标盘可读，0E / 坏道规则正确</li>
+<li>[ ] ZFS 池 ONLINE，容量、Scrub、数据集正常</li>
+<li>[ ] mdadm 阵列状态和成员数正确</li>
+<li>[ ] 25G / 10G 链路速率、光模块数据正确</li>
+<li>[ ] NVIDIA / AMD / Intel 显卡识别正确</li>
+<li>[ ] Docker 容器列表和状态正确</li>
+<li>[ ] 手机宽度无横向溢出</li>
+<li>[ ] 拔掉管理网线后仍能通过目标网络访问</li>
+<li>[ ] 告警和“不可用”状态没有误报</li>
+</ul>
+<hr />
+<h1 id="13">13. 版本记录</h1>
+<table>
+<thead>
+<tr>
+<th>版本</th>
+<th>日期</th>
+<th>变更</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>v1.1.0</td>
+<td>2026-12-02</td>
+<td>SMART 只保留坏道、备用空间、寿命等重点指标；增加十六进制编号</td>
+</tr>
+<tr>
+<td>v1.1.1</td>
+<td>2026-12-03</td>
+<td>增加 NVMe <code>0E</code> / <code>03</code> 严重监控</td>
+</tr>
+<tr>
+<td>v1.2.0</td>
+<td>2026-12-03</td>
+<td>增加 RECC 温度、主板电压、CPU/GPU 功耗、mdadm、25G 光模块、Docker；新增 <code>homeport</code> 最小权限账户</td>
+</tr>
+<tr>
+<td>v1.2.1</td>
+<td>2026-12-03</td>
+<td>修复 systemd 设备路径通配符导致 SMART 被拒绝；增加 SMART 空数据检测、<code>-d sat</code> 重试和温度显示</td>
+</tr>
+<tr>
+<td>v1.2.2</td>
+<td>2026-12-09</td>
+<td>Docker 代理改为专用账户 <code>homeport-docker</code> + socket ACL，不再以 root 运行；新增 <code>homeport-docker-acl.service</code>；安装脚本支持 <code>INSTALL_DOCKER_PROXY=0</code>；补充 ACL 排查与验收项</td>
+</tr>
+<tr>
+<td>v1.2.3</td>
+<td>2026-12-09</td>
+<td>温度与散热移除“硬盘最高”，硬盘温度只在硬盘详情展示；检测到独立显卡时显示单一“独立显卡”温度</td>
+</tr>
+<tr>
+<td>v1.2.4</td>
+<td>2026-12-09</td>
+<td>安全加固：默认移除 <code>/dev/mem</code> 和 <code>CAP_SYS_ADMIN</code>，磁盘设备改为只读，<code>/dev/zfs</code> 保留 <code>rw</code>；新增 <code>INSTALL_NVME_SMART=1</code> 可选 NVMe SMART 能力</td>
+</tr>
+<tr>
+<td>v1.2.5</td>
+<td>2026-12-09</td>
+<td>安装脚本校验 <code>NAS_MONITOR_DIR</code>，避免 sed 特殊字符和嵌套复制；部署后显式检查 Docker socket ACL，失败时告警</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.5</div>
+</main>
+</body>
+</html>
