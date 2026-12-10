@@ -48,7 +48,7 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
@@ -1158,6 +1158,7 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
             "smartPassed": None,
             "smartAvailable": False,
             "smartError": "",
+            "standby": False,
             "powerOnHours": None,
             "lastSelfTest": None,
             "errorCount": None,
@@ -1181,9 +1182,29 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
             disk["smartError"] = "smartctl 未安装"
         return disks
 
+    previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(disks))) as executor:
         results = list(executor.map(lambda disk: read_smart(disk["device"], smartctl), disks))
+    smart_copy_keys = (
+        "model", "serial", "firmware", "sizeBytes", "temperature", "rotationRpm",
+        "health", "smartPassed", "smartAvailable", "smartError", "powerOnHours",
+        "lastSelfTest", "errorCount", "attributes", "issues", "history",
+        "sparePercent", "spareThresholdPercent", "spareDelta", "wearPercent",
+        "wearDelta", "criticalWarning",
+    )
     for disk, result in zip(disks, results):
+        if result.get("standby"):
+            disk["standby"] = True
+            previous = previous_map.get(disk.get("id"))
+            if previous:
+                for key in smart_copy_keys:
+                    if key in previous:
+                        disk[key] = previous[key]
+            else:
+                disk["smartAvailable"] = False
+                disk["smartError"] = "硬盘处于待机，未唤醒；下一次采样再试"
+                disk["health"] = "UNKNOWN"
+            continue
         for key, value in result.items():
             if value is not None and value != "":
                 disk[key] = value
@@ -1192,7 +1213,6 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
 
     # Compare with the previous SMART sample. A falling spare percentage is a
     # genuine early-warning signal, while CRC/error-log counters stay historical.
-    previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
     for disk in disks:
         previous = previous_map.get(disk.get("id"))
         if not previous:
@@ -1275,8 +1295,13 @@ def read_smart(device: str, smartctl: str) -> dict:
 
     payload = None
     last_message = ""
+    is_sata = device.startswith("/dev/sd")
     for device_type in attempts:
-        args = [smartctl, "-a", "-j"]
+        args = [smartctl]
+        if is_sata:
+            # Do not spin up a standby disk just to read SMART.
+            args.extend(["-n", "standby,0"])
+        args.extend(["-a", "-j"])
         if device_type:
             args.extend(["-d", device_type])
         args.append(device)
@@ -1286,6 +1311,10 @@ def read_smart(device: str, smartctl: str) -> dict:
             parsed = json.loads(output) if output.strip() else None
         except ValueError:
             parsed = None
+        combined = ((output or "") + "\n" + (error or "")).lower()
+        if code == 2 and not smart_payload_has_data(parsed) and ("standby" in combined or "sleep mode" in combined):
+            # smartctl -n standby exits with status 2 without waking the disk.
+            return {"standby": True}
         if parsed:
             payload = parsed
             message = smart_messages(parsed)
@@ -1789,6 +1818,9 @@ def derive_alerts(snapshot: dict) -> list[dict]:
     alerts = []
     storage = snapshot.get("storage", {})
     system = snapshot.get("system", {})
+    # The first fast snapshot intentionally has no slow SMART/ZFS data yet.
+    # Do not report "not detected" until the slow pass has completed at least once.
+    warming = not snapshot.get("meta", {}).get("smartReady", True)
 
     for pool in storage.get("pools", []):
         health = str(pool.get("health") or "").upper()
@@ -1860,23 +1892,30 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "source": "SMART",
             })
 
-    if not storage.get("pools"):
+    disks = storage.get("disks") or []
+    if warming and (not storage.get("pools") or not disks):
+        alerts.append({
+            "severity": "info",
+            "title": "正在读取 SMART / ZFS 数据",
+            "detail": "CPU、内存和温度已可用，慢速指标会在首次采集完成后补齐。",
+            "source": "SYSTEM",
+        })
+    elif not storage.get("pools"):
         alerts.append({
             "severity": "info",
             "title": "未检测到 ZFS 存储池",
             "detail": "请确认 zpool 可用，并且采集器有权读取 ZFS 状态。",
             "source": "ZFS",
         })
-    disks = storage.get("disks") or []
-    if not disks:
+    if not disks and not warming:
         alerts.append({
             "severity": "info",
             "title": "未获取到硬盘 SMART 数据",
             "detail": "请确认 lsblk 与 smartctl 已安装，并检查执行权限。",
             "source": "SMART",
         })
-    else:
-        unavailable = [disk for disk in disks if disk.get("smartAvailable") is False]
+    elif disks:
+        unavailable = [disk for disk in disks if disk.get("smartAvailable") is False and not disk.get("standby")]
         if unavailable:
             alerts.append({
                 "severity": "info",
@@ -1885,7 +1924,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "source": "SMART",
             })
     sensors = snapshot.get("thermal", {}).get("sensors") or []
-    if not sensors:
+    if not sensors and not warming:
         alerts.append({
             "severity": "info",
             "title": "未检测到温度传感器",
@@ -2131,8 +2170,10 @@ class Collector:
         self._stop.set()
 
     def get_snapshot(self, timeout: float = 3.5) -> dict | None:
+        # The first fast snapshot is enough to render CPU/memory/network. Do
+        # not block the request for the slow SMART/ZFS pass just because it
+        # has not finished yet; meta.smartReady tells the UI to show progress.
         self._fast_ready.wait(timeout)
-        self._full_ready.wait(max(0.0, timeout - 0.5))
         with self._lock:
             return self._snapshot
 

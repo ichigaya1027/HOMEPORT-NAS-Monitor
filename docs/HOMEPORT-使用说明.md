@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
-| 适用版本 | v1.2.5 |
-| 更新日期 | 2026-12-09 |
+| 适用版本 | v1.2.6 |
+| 更新日期 | 2026-12-10 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
 | 访问方式 | 内网 Web、Tailscale 内网访问 |
@@ -138,6 +138,8 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 - ATA / NVMe 错误日志条数
 - 异常断电次数
 
+SATA 盘查询时使用 `smartctl -n standby,0`：待机盘不会被唤醒，页面复用上一轮 SMART 结果；下一次磁盘活跃后再更新。
+
 SMART 编号以两位十六进制显示，例如 `05`、`0E`、`B8`、`C5`、`C7`。
 
 当 `smartctl` 返回空数据时，页面会显示“SMART 数据不可用”和具体原因，不会显示绿色的“未发现异常”。采集器会尝试 `-d sat`、`usbjmicron`、`usbsunplus` 等透传类型。
@@ -220,7 +222,7 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 方式二：使用离线发布包
 
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
+unzip HOMEPORT-NAS-Monitor-v1.2.6.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 ```
@@ -236,7 +238,7 @@ cd nas-monitor
 - 默认不授予 `CAP_SYS_ADMIN`、不开放 `/dev/mem`、磁盘设备只给读权限
 - 设置 `INSTALL_DOCKER_PROXY=0` 可完全跳过 Docker 代理
 - 有 NVMe 且需要 NVMe SMART 时，使用 `INSTALL_NVME_SMART=1` 生成能力 drop-in
-- 校验 `NAS_MONITOR_DIR`：拒绝相对路径、`&`、`|`、反斜杠、空白和源码目录内部的路径
+- 校验 `NAS_MONITOR_DIR`：拒绝相对路径、`..`、`&`、`|`、`%`、反斜杠、空白和源码目录内部的路径，并用 `realpath -m` 规范化
 - 部署后显式检查 Docker socket ACL；未生效会打印警告，不再静默继续
 
 ## 6.3 验证
@@ -270,7 +272,7 @@ cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 
-不要只覆盖文件：v1.2.5 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
+不要只覆盖文件：v1.2.6 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
 
 ---
 
@@ -343,6 +345,7 @@ DeviceAllow=/dev/zfs rw
 
 - `homeport-docker-acl.service` 给 `/run/docker.sock` 增加 `u:homeport-docker:rw` ACL
 - `homeport-docker-proxy.service` 以 `homeport-docker` 身份运行，`CapabilityBoundingSet` 为空
+- ACL 服务使用最小沙箱（`ProtectSystem=full`、空能力集）并跟随 `docker.socket` / `docker.service` 重启
 - 只监听 `127.0.0.1:2377`
 - 只允许 `GET /containers/json?all=1`
 - 只返回容器名称和状态
@@ -590,7 +593,8 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 | v1.2.3 | 2026-12-09 | 温度与散热移除“硬盘最高”，硬盘温度只在硬盘详情展示；检测到独立显卡时显示单一“独立显卡”温度 |
 | v1.2.4 | 2026-12-09 | 安全加固：默认移除 `/dev/mem` 和 `CAP_SYS_ADMIN`，磁盘设备改为只读，`/dev/zfs` 保留 `rw`；新增 `INSTALL_NVME_SMART=1` 可选 NVMe SMART 能力 |
 | v1.2.5 | 2026-12-09 | 安装脚本校验 `NAS_MONITOR_DIR`，避免 sed 特殊字符和嵌套复制；部署后显式检查 Docker socket ACL，失败时告警 |
+| v1.2.6 | 2026-12-10 | 冷启动先返回快照；SATA SMART 使用 `-n standby,0` 并复用待机盘缓存；Docker 代理关闭 keep-alive；安装脚本拒绝 `..`；systemd 增加 ZFS 导入顺序、`MemoryMax=256M`、`SyslogIdentifier` 和 ACL 沙盒 |
 
 ---
 
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.5</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.6</div>

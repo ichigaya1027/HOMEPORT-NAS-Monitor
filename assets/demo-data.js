@@ -409,7 +409,7 @@
         collectorMs: 18,
         refreshSeconds: 5,
         ip: "192.168.10.20",
-        version: "1.2.5",
+        version: "1.2.6",
         smartReady: true
       },
       system: {

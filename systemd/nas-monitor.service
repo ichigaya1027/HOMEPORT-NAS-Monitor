@@ -1,6 +1,6 @@
 [Unit]
 Description=HOMEPORT NAS Monitor
-After=network-online.target
+After=network-online.target zfs-import.target
 Wants=network-online.target
 
 [Service]
@@ -14,6 +14,8 @@ RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=NAS_MONITOR_DOCKER_API=http://127.0.0.1:2377
+MemoryMax=256M
+SyslogIdentifier=nas-monitor
 UMask=0077
 
 # 读取 SATA SMART / i2c / 光模块所需的最小能力集。

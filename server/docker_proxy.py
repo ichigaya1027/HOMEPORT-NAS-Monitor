@@ -21,7 +21,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 DOCKER_SOCKET = "/var/run/docker.sock"
 
 
@@ -50,7 +50,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        # The proxy is localhost-only and has no need for keep-alive. Closing
+        # also prevents an idle client from pinning a handler thread forever.
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
         if self.command != "HEAD":
             self.wfile.write(body)
 

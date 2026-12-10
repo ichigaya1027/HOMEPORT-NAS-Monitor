@@ -25,14 +25,23 @@ if [[ "${TARGET_DIR}" != /* || "${TARGET_DIR}" == "/" ]]; then
   echo "NAS_MONITOR_DIR 必须是绝对路径，且不能是 /" >&2
   exit 1
 fi
-if [[ "${TARGET_DIR}" == *"&"* || "${TARGET_DIR}" == *"|"* || "${TARGET_DIR}" == *"\\"* || "${TARGET_DIR}" == *[[:space:]]* ]]; then
-  echo "NAS_MONITOR_DIR 不能包含 &、|、反斜杠或空白字符：${TARGET_DIR}" >&2
+if [[ "${TARGET_DIR}" == *"&"* || "${TARGET_DIR}" == *"|"* || "${TARGET_DIR}" == *"\\"* || "${TARGET_DIR}" == *"%"* || "${TARGET_DIR}" == *[[:space:]]* ]]; then
+  echo "NAS_MONITOR_DIR 不能包含 &、|、%、反斜杠或空白字符：${TARGET_DIR}" >&2
   exit 1
 fi
-# 去掉末尾的 /，避免 /opt/nas-monitor 与 /opt/nas-monitor/ 被当成不同目录。
-while [[ "${TARGET_DIR}" == */ ]]; do
-  TARGET_DIR="${TARGET_DIR%/}"
-done
+# 拒绝 .. 段，避免 /opt/../etc 这类路径把 chown/chmod/cp 作用到相邻目录。
+case "${TARGET_DIR}" in
+  *"/../"*|*"/..") echo "NAS_MONITOR_DIR 不能包含 .. 路径段：${TARGET_DIR}" >&2; exit 1 ;;
+esac
+# 规范化 .、.. 解析和末尾斜杠；不存在的目录也能得到规范路径。
+if ! TARGET_DIR="$(realpath -m -- "${TARGET_DIR}")"; then
+  echo "无法规范化 NAS_MONITOR_DIR：${TARGET_DIR}" >&2
+  exit 1
+fi
+if [[ "${TARGET_DIR}" == "/" ]]; then
+  echo "NAS_MONITOR_DIR 不能是 /" >&2
+  exit 1
+fi
 # 允许用户把目标目录放在源码目录之外；禁止目标目录嵌套在源码目录内，
 # 否则 cp -a 可能把目标目录自身再复制进去。
 if [[ "${TARGET_DIR}" != "${SOURCE_DIR}" && "${TARGET_DIR}/" == "${SOURCE_DIR}/"* ]]; then

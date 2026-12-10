@@ -4,6 +4,8 @@
 
 > 完整使用与部署文档：[Markdown](docs/HOMEPORT-使用说明.md) · [HTML](docs/HOMEPORT-使用说明.html)
 
+> **v1.2.6**：冷启动先返回快照、SATA `smartctl` 增加 `-n standby,0` 并复用待机盘缓存、Docker 代理关闭 keep-alive；安装脚本拒绝 `..` 路径；systemd 增加 ZFS 导入顺序、内存上限和 ACL 沙盒。
+
 > **v1.2.5**：安装脚本校验 `NAS_MONITOR_DIR`（拒绝相对路径、`&`/`|`/空白），并在部署后显式检查 Docker socket ACL，不再静默吞掉授权失败。
 
 > **v1.2.4**：安全加固——默认移除 `/dev/mem` 和 `CAP_SYS_ADMIN`，磁盘设备只给读权限，`/dev/zfs` 保持 `rw`；NVMe SMART 用 `INSTALL_NVME_SMART=1` 单独开启。
@@ -70,6 +72,8 @@ v1.1.0 起只把真正影响数据安全的关键指标计入“需要关注”�
 - `C7` 接口 CRC 错误数
 - ATA / NVMe 错误日志条数
 - 异常断电次数
+
+SATA 盘查询时使用 `smartctl -n standby,0`：待机盘不会被唤醒，页面复用上一轮 SMART 结果；下一次磁盘活跃后再更新。
 
 SMART 项目编号统一显示为两位十六进制，例如 `05`、`0E`、`B8`、`C5`、`C7`。这样一块只有历史 CRC、但 05/C5/C6 都为 0 的硬盘会显示“正常”，历史值仍可在硬盘详情里查看。
 
@@ -198,6 +202,8 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 - `ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`
 - `NoNewPrivileges=true`
 - 项目文件 `root:root` 且只读，服务账户没有写权限
+- `MemoryMax=256M`、`SyslogIdentifier=nas-monitor`；`After=zfs-import.target` 避免 ZFS 池尚未导入时先启动
+- ACL 服务使用最小沙箱和 `ProtectSystem=full`，并跟随 `docker.socket` / `docker.service` 重启
 
 ## 快速预览
 
@@ -261,6 +267,7 @@ zfs list
 ```bash
 git clone https://github.com/ichigaya1027/HOMEPORT-NAS-Monitor.git
 cd HOMEPORT-NAS-Monitor
+# NAS_MONITOR_DIR 必须是绝对路径，且不能包含 ..、&、|、%、反斜杠或空白
 sudo chmod +x install.sh
 # 普通 SATA / ZFS 机器：
 sudo env INSTALL_DEPS=1 ./install.sh
@@ -297,7 +304,7 @@ http://<NAS-IP>:8090/
 
 ### 3. 从旧版本升级
 
-v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
+v1.2.6 增加冷启动快速快照、SATA 待机盘缓存、Docker 代理短连接、`..` 路径拒绝和 systemd 的 ZFS 顺序/内存限制。v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
 
 ```bash
 cd HOMEPORT-NAS-Monitor

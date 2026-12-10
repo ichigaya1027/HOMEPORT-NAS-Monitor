@@ -222,8 +222,8 @@ body {
     <h2>使用与部署说明</h2>
     <p class="cover-lead">温度 · ZFS · SMART · 供电 · 阵列 · 网络 · Docker</p>
     <div class="cover-meta">
-      <div><span>版本</span><strong>v1.2.5</strong></div>
-      <div><span>日期</span><strong>2026-12-09</strong></div>
+      <div><span>版本</span><strong>v1.2.6</strong></div>
+      <div><span>日期</span><strong>2026-12-10</strong></div>
       <div><span>适用</span><strong>Debian 12 / 13</strong></div>
     </div>
     <div class="cover-note">内部部署文档 · 只读监控 · 最小权限</div>
@@ -312,7 +312,7 @@ body {
 </tr>
 <tr>
 <td>适用版本</td>
-<td>v1.2.5</td>
+<td>v1.2.6</td>
 </tr>
 <tr>
 <td>更新日期</td>
@@ -669,7 +669,7 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 </code></pre>
 <p>方式二：使用离线发布包</p>
-<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.5.zip
+<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.6.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 </code></pre>
@@ -684,7 +684,7 @@ cd nas-monitor
 <li>默认不授予 <code>CAP_SYS_ADMIN</code>、不开放 <code>/dev/mem</code>、磁盘设备只给读权限</li>
 <li>设置 <code>INSTALL_DOCKER_PROXY=0</code> 可完全跳过 Docker 代理</li>
 <li>有 NVMe 且需要 NVMe SMART 时，使用 <code>INSTALL_NVME_SMART=1</code> 生成能力 drop-in</li>
-<li>校验 <code>NAS_MONITOR_DIR</code>：拒绝相对路径、<code>&amp;</code>、<code>|</code>、反斜杠、空白和源码目录内部的路径</li>
+<li>校验 <code>NAS_MONITOR_DIR</code>：拒绝相对路径、<code>..</code>、<code>&amp;</code>、<code>|</code>、<code>%</code>、反斜杠、空白和源码目录内部的路径，并用 <code>realpath -m</code> 规范化</li>
 <li>部署后显式检查 Docker socket ACL；未生效会打印警告，不再静默继续</li>
 </ul>
 <h2 id="63">6.3 验证</h2>
@@ -706,7 +706,7 @@ curl --noproxy "*" -s http://127.0.0.1:8090/api/health
 <pre><code class="language-bash">cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 </code></pre>
-<p>不要只覆盖文件：v1.2.5 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
+<p>不要只覆盖文件：v1.2.6 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
 <hr />
 <h1 id="7">7. 账户与权限</h1>
 <h2 id="71">7.1 专用账户</h2>
@@ -774,6 +774,7 @@ DeviceAllow=/dev/zfs rw
 <ul>
 <li><code>homeport-docker-acl.service</code> 给 <code>/run/docker.sock</code> 增加 <code>u:homeport-docker:rw</code> ACL</li>
 <li><code>homeport-docker-proxy.service</code> 以 <code>homeport-docker</code> 身份运行，<code>CapabilityBoundingSet</code> 为空</li>
+<li>ACL 服务使用最小沙箱（<code>ProtectSystem=full</code>、空能力集）并跟随 <code>docker.socket</code> / <code>docker.service</code> 重启</li>
 <li>只监听 <code>127.0.0.1:2377</code></li>
 <li>只允许 <code>GET /containers/json?all=1</code></li>
 <li>只返回容器名称和状态</li>
@@ -1070,10 +1071,15 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <td>2026-12-09</td>
 <td>安装脚本校验 <code>NAS_MONITOR_DIR</code>，避免 sed 特殊字符和嵌套复制；部署后显式检查 Docker socket ACL，失败时告警</td>
 </tr>
+<tr>
+<td>v1.2.6</td>
+<td>2026-12-10</td>
+<td>冷启动先返回快照；SATA SMART 使用 <code>-n standby,0</code> 并复用待机盘缓存；Docker 代理关闭 keep-alive；安装脚本拒绝 <code>..</code>；systemd 增加 ZFS 导入顺序、<code>MemoryMax=256M</code>、<code>SyslogIdentifier</code> 和 ACL 沙盒</td>
+</tr>
 </tbody>
 </table>
 <hr />
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.5</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.6</div>
 </main>
 </body>
 </html>
