@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
-| 适用版本 | v1.2.6 |
-| 更新日期 | 2026-12-10 |
+| 适用版本 | v1.2.7 |
+| 更新日期 | 2026-12-11 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
 | 访问方式 | 内网 Web、Tailscale 内网访问 |
@@ -146,7 +146,7 @@ SMART 编号以两位十六进制显示，例如 `05`、`0E`、`B8`、`C5`、`C7
 
 ## 4.3 其他阈值
 
-- CPU / GPU：80°C 警告，90°C 严重
+- CPU：80°C 警告，90°C 严重；GPU：80°C 警告，88°C 严重
 - HDD：46°C 警告，53°C 严重
 - NVMe：70°C 警告，80°C 严重
 - RECC 内存：80°C 警告，85°C 严重
@@ -179,7 +179,7 @@ Python 采集器 + 静态 Web 服务
 
 - 前端每 5 秒拉取一次 `/api/status`
 - 快速指标 5 秒刷新；SMART、ZFS 详情、服务等慢指标默认 30 秒
-- 趋势历史保留约 5 分钟
+- 趋势历史保留 60 个采样点；默认约 5 分钟，实际窗口随 `--interval` 变化
 - 采集器只读，不提供写入接口
 - Docker 代理以 `homeport-docker` 账户运行，只监听 127.0.0.1，只转发容器列表
 - Docker socket 通过 ACL 授权给 `homeport-docker`，不使用 `docker` 组
@@ -222,7 +222,7 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 方式二：使用离线发布包
 
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.6.zip
+unzip HOMEPORT-NAS-Monitor-v1.2.7.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 ```
@@ -272,7 +272,7 @@ cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 
-不要只覆盖文件：v1.2.6 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
+不要只覆盖文件：v1.2.7 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
 
 ---
 
@@ -594,7 +594,10 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 | v1.2.4 | 2026-12-09 | 安全加固：默认移除 `/dev/mem` 和 `CAP_SYS_ADMIN`，磁盘设备改为只读，`/dev/zfs` 保留 `rw`；新增 `INSTALL_NVME_SMART=1` 可选 NVMe SMART 能力 |
 | v1.2.5 | 2026-12-09 | 安装脚本校验 `NAS_MONITOR_DIR`，避免 sed 特殊字符和嵌套复制；部署后显式检查 Docker socket ACL，失败时告警 |
 | v1.2.6 | 2026-12-10 | 冷启动先返回快照；SATA SMART 使用 `-n standby,0` 并复用待机盘缓存；Docker 代理关闭 keep-alive；安装脚本拒绝 `..`；systemd 增加 ZFS 导入顺序、`MemoryMax=256M`、`SyslogIdentifier` 和 ACL 沙盒 |
+| v1.2.7 | 2026-12-11 | 安装脚本账户校验并写入自定义账户 unit；SMART/ZFS 后台采集、时间预算与 `-d` 透传缓存；降级池告警改用 `status/action`；HTTP 空闲连接超时；前端保留最后实时数据并区分预热/离线；温度等级由后端统一；硬盘列表增量更新 |
+
+> v1.2.7 未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。
 
 ---
 
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.6</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.7</div>

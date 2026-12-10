@@ -11,7 +11,7 @@
   --text: #e9f0f9;
   --text-soft: #b6c3d4;
   --muted: #7e8da3;
-  --faint: #5d6b7f;
+  --faint: #7f90a7;
   --accent: #45e0c0;
   --accent-ink: #062f28;
   --accent-soft: rgba(69, 224, 192, 0.11);
@@ -47,7 +47,7 @@ html[data-theme="light"] {
   --text: #102236;
   --text-soft: #40546d;
   --muted: #5f7188;
-  --faint: #7b8ca1;
+  --faint: #5f7188;
   --accent: #0a9b82;
   --accent-ink: #ffffff;
   --accent-soft: rgba(10, 155, 130, 0.1);
@@ -2102,6 +2102,26 @@ html[data-theme="light"] .capacity-track {
 
 .optical-row.is-warning strong {
   color: var(--amber);
+}
+
+.optical-row.is-critical {
+  color: var(--red);
+}
+
+.optical-row.is-critical strong {
+  color: var(--red);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .md-section,

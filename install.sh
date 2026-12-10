@@ -15,14 +15,51 @@ DOCKER_PROXY_USER="${NAS_MONITOR_DOCKER_USER:-homeport-docker}"
 DOCKER_PROXY_ENABLED="${INSTALL_DOCKER_PROXY:-1}"
 NVME_SMART_ENABLED="${INSTALL_NVME_SMART:-0}"
 
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+# 只接受由本脚本创建（GECOS 含 HOMEPORT）的既有系统账户；
+# 拒绝 root、普通用户和已有系统服务账户，避免 usermod/passwd -l 锁死别人。
+validate_account() {
+  local name="$1" role="$2"
+  if [[ ! "${name}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    die "${role}账户名不合法：${name}（只允许小写字母、数字、_、-）"
+  fi
+  if [[ "${name}" == "root" ]]; then
+    die "${role}账户不能是 root"
+  fi
+  if getent passwd "${name}" >/dev/null 2>&1; then
+    local uid gecos
+    uid="$(id -u "${name}")"
+    gecos="$(getent passwd "${name}" | cut -d: -f5)"
+    if (( uid == 0 )); then
+      die "${role}账户不能是 UID 0：${name}"
+    fi
+    if (( uid >= 1000 )); then
+      die "${role}账户已是普通用户，拒绝接管：${name}（UID ${uid}）"
+    fi
+    if [[ "${gecos}" != *HOMEPORT* ]]; then
+      die "${role}账户已存在但不是 HOMEPORT 创建的，拒绝修改：${name}"
+    fi
+  fi
+}
+
 if [[ "${DOCKER_PROXY_USER}" == "${MONITOR_USER}" ]]; then
   echo "Docker 代理账户不能与监控账户相同，否则代理隔离失效。" >&2
   exit 1
 fi
+validate_account "${MONITOR_USER}" "监控"
+validate_account "${DOCKER_PROXY_USER}" "Docker 代理"
 
 # 拒绝会破坏 sed 模板、systemd 单元或 cp 语义的目标路径。
 if [[ "${TARGET_DIR}" != /* || "${TARGET_DIR}" == "/" ]]; then
   echo "NAS_MONITOR_DIR 必须是绝对路径，且不能是 /" >&2
+  exit 1
+fi
+if [[ -L "${TARGET_DIR}" ]]; then
+  echo "NAS_MONITOR_DIR 不能是符号链接：${TARGET_DIR}" >&2
   exit 1
 fi
 if [[ "${TARGET_DIR}" == *"&"* || "${TARGET_DIR}" == *"|"* || "${TARGET_DIR}" == *"\\"* || "${TARGET_DIR}" == *"%"* || "${TARGET_DIR}" == *[[:space:]]* ]]; then
@@ -41,6 +78,22 @@ fi
 if [[ "${TARGET_DIR}" == "/" ]]; then
   echo "NAS_MONITOR_DIR 不能是 /" >&2
   exit 1
+fi
+# 拒绝系统目录，避免 realpath 解析符号链接后把 chown/chmod 作用到 /etc 等位置。
+case "${TARGET_DIR}" in
+  /etc|/etc/*|/usr|/usr/*|/var|/var/*|/root|/root/*|/home|/home/*|/boot|/boot/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*)
+    echo "NAS_MONITOR_DIR 指向系统目录，拒绝执行：${TARGET_DIR}" >&2
+    exit 1 ;;
+esac
+# 已有内容的目录必须是 HOMEPORT 安装目录；否则 chown -R/chmod -R 会波及用户数据。
+if [[ -d "${TARGET_DIR}" ]] && [[ -n "$(ls -A -- "${TARGET_DIR}" 2>/dev/null || true)" ]]; then
+  if [[ ! -f "${TARGET_DIR}/index.html" || ! -f "${TARGET_DIR}/server/nas_monitor.py" ]]; then
+    if [[ "${NAS_MONITOR_FORCE:-0}" != "1" ]]; then
+      echo "目标目录非空且不像 HOMEPORT 安装目录：${TARGET_DIR}" >&2
+      echo "如确认要覆盖，请加 NAS_MONITOR_FORCE=1 再运行。" >&2
+      exit 1
+    fi
+  fi
 fi
 # 允许用户把目标目录放在源码目录之外；禁止目标目录嵌套在源码目录内，
 # 否则 cp -a 可能把目标目录自身再复制进去。
@@ -106,12 +159,14 @@ if [[ "${SOURCE_DIR}" != "${TARGET_DIR}" ]]; then
     "${SOURCE_DIR}/assets" "${SOURCE_DIR}/server" "${SOURCE_DIR}/systemd" \
     "${SOURCE_DIR}/README.md" "${SOURCE_DIR}/docs" "${SOURCE_DIR}/examples" \
     "${SOURCE_DIR}/install.sh" "${TARGET_DIR}/"
+  chown -R root:root "${TARGET_DIR}"
+  chmod -R u=rwX,go=rX "${TARGET_DIR}"
 fi
-chown -R root:root "${TARGET_DIR}"
-chmod -R u=rwX,go=rX "${TARGET_DIR}"
 
 echo "==> 安装 systemd 服务"
-sed "s|/opt/nas-monitor|${TARGET_DIR}|g" \
+sed -e "s|/opt/nas-monitor|${TARGET_DIR}|g" \
+    -e "s|^User=homeport$|User=${MONITOR_USER}|" \
+    -e "s|^Group=homeport$|Group=${MONITOR_USER}|" \
   "${SOURCE_DIR}/systemd/nas-monitor.service" > /etc/systemd/system/nas-monitor.service
 sed -e "s|/opt/nas-monitor|${TARGET_DIR}|g" \
     -e "s|homeport-docker|${DOCKER_PROXY_USER}|g" \

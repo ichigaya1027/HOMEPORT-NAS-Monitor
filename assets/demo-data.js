@@ -409,7 +409,7 @@
         collectorMs: 18,
         refreshSeconds: 5,
         ip: "192.168.10.20",
-        version: "1.2.6",
+        version: "1.2.7",
         smartReady: true
       },
       system: {
@@ -520,6 +520,7 @@
           passed: 9,
           warnings: 1,
           failed: 0,
+          unknown: 0,
           unavailable: 0
         },
         mdArrays: [

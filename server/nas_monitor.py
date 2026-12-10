@@ -10,7 +10,7 @@ It collects:
   * ZFS pool capacity, health, scrub state, datasets and ARC statistics
   * per-disk SMART health (smartctl -j), including failing attributes
   * system services and optional APC UPS data
-  * a rolling 2-minute history for the web charts
+  * a rolling 5-minute history (60 points) for the web charts
 
 The HTTP API returns JSON at /api/status. Static files are served from the
 project root. No endpoint writes to the host.
@@ -48,7 +48,7 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
@@ -111,6 +111,41 @@ NVME_CRITICAL_LABELS = {
     4: "易失内存备份失败",
     5: "持久内存区域只读",
 }
+SMART_NON_NUMERIC_CODES = {
+    "error_log": "LOG",
+    "overall": "OVR",
+    "num_err_log_entries": "0F",
+    "unsafe_shutdowns": "0C",
+}
+# Remember which smartctl pass-through type worked, so USB bridges are not
+# probed with all four types on every SMART cycle.
+_SMART_TYPE_CACHE: dict[str, str] = {}
+
+# Single source for temperature alert levels. Frontend renders these severities
+# instead of keeping a second copy of the thresholds.
+TEMP_LIMITS = {
+    "cpu": (80.0, 90.0),
+    "gpu": (80.0, 88.0),
+    "hdd": (46.0, 53.0),
+    "nvme": (70.0, 80.0),
+    "dimm": (80.0, 85.0),
+}
+
+
+def temperature_severity(kind: str | None, value) -> str | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    limits = TEMP_LIMITS.get(str(kind or ""))
+    if not limits:
+        return None
+    warning, critical = limits
+    if number >= critical:
+        return "critical"
+    if number >= warning:
+        return "warning"
+    return "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -192,8 +227,11 @@ def smart_raw_int(value):
 
 def smart_code(attr_id) -> str | None:
     """Format a SMART item id as two-digit uppercase hex (197 -> C5, 0E stays 0E)."""
-    if isinstance(attr_id, str) and attr_id in NVME_ATTR_CODES:
-        return NVME_ATTR_CODES[attr_id]
+    if isinstance(attr_id, str):
+        if attr_id in NVME_ATTR_CODES:
+            return NVME_ATTR_CODES[attr_id]
+        if attr_id in SMART_NON_NUMERIC_CODES:
+            return SMART_NON_NUMERIC_CODES[attr_id]
     try:
         numeric = int(attr_id)
     except (TypeError, ValueError):
@@ -564,6 +602,8 @@ def collect_pools_fast() -> list[dict]:
             "fragmentation": round(fragmentation, 0) if fragmentation is not None else None,
             "dedupRatio": dedup,
             "errors": "No known data errors" if health == "ONLINE" else "",
+            "status": None,
+            "action": None,
             "scan": None,
             "datasets": [],
         })
@@ -571,10 +611,22 @@ def collect_pools_fast() -> list[dict]:
 
 
 def normalize_device(path: str) -> str:
+    """Strip a partition suffix only; keep names like dm-0, md0 and by-id hashes intact."""
     name = path.rstrip("/").split("/")[-1]
-    if name.startswith("nvme"):
-        return re.sub(r"p\d+$", "", name)
-    return re.sub(r"\d+$", "", name)
+    if not name:
+        return name
+    for pattern in (
+        r"(nvme\d+n\d+)p\d+",      # nvme0n1p1 -> nvme0n1
+        r"(sd[a-z]+)\d+",          # sda1 -> sda
+        r"(vd[a-z]+)\d+",          # vda1 -> vda
+        r"(xvd[a-z]+)\d+",         # xvda1 -> xvda
+        r"(hd[a-z]+)\d+",          # hda1 -> hda
+        r"(mmcblk\d+)p\d+",        # mmcblk0p1 -> mmcblk0
+    ):
+        match = re.fullmatch(pattern, name)
+        if match:
+            return match.group(1)
+    return name
 
 
 def parse_scan_date(text: str) -> str | None:
@@ -591,9 +643,11 @@ def parse_scan_date(text: str) -> str | None:
     return None
 
 
-def parse_zpool_status(output: str, pool_name: str) -> tuple[dict | None, str, dict[str, dict]]:
+def parse_zpool_status(output: str, pool_name: str) -> tuple[dict | None, str, dict[str, dict], str, str]:
     scan = None
     errors = ""
+    status = ""
+    action = ""
     members: dict[str, dict] = {}
     section = "data"
     lines = output.splitlines()
@@ -636,6 +690,10 @@ def parse_zpool_status(output: str, pool_name: str) -> tuple[dict | None, str, d
                     extra.append(next_line)
                     cursor += 1
                 errors = " ".join(extra)
+        if stripped.startswith("status:"):
+            status = stripped[7:].strip()
+        if stripped.startswith("action:"):
+            action = stripped[7:].strip()
         if stripped in ("logs", "cache", "spares", "special", "dedup"):
             section = stripped
 
@@ -660,7 +718,7 @@ def parse_zpool_status(output: str, pool_name: str) -> tuple[dict | None, str, d
             }.get(section, "存储池成员")
             members[device] = {"pool": pool_name, "role": role}
 
-    return scan, errors, members
+    return scan, errors, members, status, action
 
 
 def collect_datasets(pool_name: str) -> list[dict]:
@@ -700,13 +758,17 @@ def enrich_pools(pools: list[dict]) -> tuple[list[dict], dict[str, dict]]:
         code, output, _ = run([zpool, "status", "-P", pool["name"]], timeout=6)
         if code != 0:
             continue
-        scan, errors, pool_members = parse_zpool_status(output, pool["name"])
+        scan, errors, pool_members, status, action = parse_zpool_status(output, pool["name"])
         if scan:
             pool["scan"] = scan
         if errors:
             pool["errors"] = errors
         elif pool.get("health") == "ONLINE":
             pool["errors"] = "No known data errors"
+        if status:
+            pool["status"] = status
+        if action:
+            pool["action"] = action
         pool["datasets"] = collect_datasets(pool["name"])
         members.update(pool_members)
     return pools, members
@@ -1109,7 +1171,7 @@ class NetworkTracker:
 # ---------------------------------------------------------------------------
 
 
-def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | None = None) -> list[dict]:
+def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | None = None, budget_seconds: float = 20.0) -> list[dict]:
     lsblk = command_path("lsblk")
     if not lsblk:
         return []
@@ -1151,7 +1213,7 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
             "type": disk_type,
             "sizeBytes": size,
             "temperature": None,
-            "rotationRpm": 7200 if disk_type == "HDD" else None,
+            "rotationRpm": None,
             "role": member.get("role", "未加入存储池"),
             "pool": member.get("pool", ""),
             "health": "UNKNOWN",
@@ -1183,8 +1245,9 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
         return disks
 
     previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
+    deadline = time.monotonic() + max(2.0, budget_seconds)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(disks))) as executor:
-        results = list(executor.map(lambda disk: read_smart(disk["device"], smartctl), disks))
+        results = list(executor.map(lambda disk: read_smart(disk["device"], smartctl, deadline), disks))
     smart_copy_keys = (
         "model", "serial", "firmware", "sizeBytes", "temperature", "rotationRpm",
         "health", "smartPassed", "smartAvailable", "smartError", "powerOnHours",
@@ -1276,7 +1339,7 @@ def smart_error_text(message: str) -> str:
     return "未读取到 SMART 数据：可能被 USB / RAID 控制器拦截，或设备未启用 SMART。"
 
 
-def read_smart(device: str, smartctl: str) -> dict:
+def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dict:
     if not re.fullmatch(r"/dev/[A-Za-z0-9._-]+", device):
         return {
             "smartAvailable": False,
@@ -1292,11 +1355,20 @@ def read_smart(device: str, smartctl: str) -> dict:
         # Some USB bridges answer the default probe with JSON but no SMART
         # payload, so retry explicit pass-through types whenever data is absent.
         attempts.extend(["sat", "usbjmicron", "usbsunplus"])
+    cached_type = _SMART_TYPE_CACHE.get(device)
+    if cached_type:
+        attempts = [cached_type] + [item for item in attempts if item != cached_type]
 
     payload = None
     last_message = ""
     is_sata = device.startswith("/dev/sd")
     for device_type in attempts:
+        if deadline is not None and time.monotonic() >= deadline:
+            last_message = last_message or "本轮 SMART 时间预算已用尽，下一轮再试"
+            break
+        timeout = 6.0
+        if deadline is not None:
+            timeout = max(0.5, min(6.0, deadline - time.monotonic()))
         args = [smartctl]
         if is_sata:
             # Do not spin up a standby disk just to read SMART.
@@ -1305,7 +1377,7 @@ def read_smart(device: str, smartctl: str) -> dict:
         if device_type:
             args.extend(["-d", device_type])
         args.append(device)
-        code, output, error = run(args, timeout=6)
+        code, output, error = run(args, timeout=timeout)
         parsed = None
         try:
             parsed = json.loads(output) if output.strip() else None
@@ -1321,6 +1393,8 @@ def read_smart(device: str, smartctl: str) -> dict:
             if message:
                 last_message = message
             if smart_payload_has_data(parsed):
+                if device_type:
+                    _SMART_TYPE_CACHE[device] = device_type
                 break
         elif error:
             last_message = error.strip()
@@ -1814,6 +1888,18 @@ def collect_ups() -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+def pool_alert_detail(pool: dict) -> str:
+    """Explain a non-ONLINE pool without repeating 'No known data errors'."""
+    for key in ("status", "action"):
+        text = str(pool.get(key) or "").strip()
+        if text and "no known data errors" not in text.lower():
+            return text[:300]
+    errors = str(pool.get("errors") or "").strip()
+    if errors and "no known data errors" not in errors.lower():
+        return errors[:300]
+    return "请运行 zpool status -v 检查设备状态。"
+
+
 def derive_alerts(snapshot: dict) -> list[dict]:
     alerts = []
     storage = snapshot.get("storage", {})
@@ -1835,7 +1921,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             alerts.append({
                 "severity": "critical" if health in ("FAULTED", "UNAVAIL") else "warning",
                 "title": "存储池 " + str(pool.get("name")) + " 状态 " + health_label,
-                "detail": pool.get("errors") or "请运行 zpool status 检查设备状态。",
+                "detail": pool_alert_detail(pool),
                 "source": "ZFS",
             })
         capacity = as_float(pool.get("capacity"), 0) or 0
@@ -2019,7 +2105,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
     return alerts
 
 
-def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> dict:
+def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int, slow_ms: int | None = None) -> dict:
     sensors = [dict(item) for item in (fast.get("sensors") or [])]
     fans = [dict(item) for item in (fast.get("fans") or [])]
     disks = [dict(item) for item in (slow.get("disks") or [])]
@@ -2052,6 +2138,9 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> 
     system["memory"] = memory
     system["gpu"] = gpu
     system["network"] = network
+    cpu["tempSeverity"] = temperature_severity("cpu", cpu.get("temperature"))
+    if gpu:
+        gpu["tempSeverity"] = temperature_severity("gpu", gpu.get("temperature"))
 
     if arc.get("sizeBytes"):
         memory["arcBytes"] = arc.get("sizeBytes")
@@ -2064,7 +2153,7 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> 
             "label": "独立显卡",
             "value": round(float(gpu["temperature"]), 1),
             "kind": "gpu",
-            "max": 90,
+            "max": 88,
             "source": "GPU",
         })
     nvme_temps = [disk.get("temperature") for disk in disks if disk.get("type") == "NVMe" and disk.get("temperature") is not None]
@@ -2076,6 +2165,11 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> 
             sensors.append({"label": "NVMe 最高", "value": round(max(nvme_temps), 1), "kind": "nvme", "max": 80, "source": "smartctl"})
     priority = {"cpu": 0, "gpu": 1, "dimm": 2, "nvme": 4, "board": 5}
     sensors.sort(key=lambda item: (priority.get(item.get("kind"), 9), str(item.get("label"))))
+    for sensor in sensors:
+        sensor["severity"] = temperature_severity(sensor.get("kind"), sensor.get("value"))
+    for disk in disks:
+        disk_kind = "nvme" if disk.get("type") == "NVMe" else "hdd" if disk.get("type") == "HDD" else None
+        disk["tempSeverity"] = temperature_severity(disk_kind, disk.get("temperature"))
 
     all_temps = [item.get("value") for item in sensors if item.get("value") is not None]
     thermal = {
@@ -2089,8 +2183,8 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> 
     for disk in disks:
         if disk.get("smartAvailable") is False:
             smart_summary["unavailable"] += 1
-        else:
-            smart_summary["checked"] += 1
+            continue
+        smart_summary["checked"] += 1
         health = disk.get("health")
         if health == "PASSED":
             smart_summary["passed"] += 1
@@ -2110,6 +2204,7 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int) -> 
         "uptimeSeconds": uptime,
         "source": "live",
         "collectorMs": collector_ms,
+        "slowMs": slow_ms,
         "refreshSeconds": fast.get("interval", DEFAULT_INTERVAL),
         "ip": (network or {}).get("ip"),
         "version": VERSION,
@@ -2151,9 +2246,11 @@ class Collector:
         self.interval = max(2, int(interval))
         self.smart_interval = max(10, int(smart_interval))
         self._lock = threading.Lock()
+        self._history_lock = threading.Lock()
+        self._slow_lock = threading.Lock()
+        self._publish_lock = threading.Lock()
         self._snapshot = None
         self._fast_ready = threading.Event()
-        self._full_ready = threading.Event()
         self._stop = threading.Event()
         self._history: deque[dict] = deque(maxlen=60)
         self._thread = threading.Thread(target=self._run, name="homeport-collector", daemon=True)
@@ -2162,12 +2259,21 @@ class Collector:
         self._network_tracker = NetworkTracker()
         self._slow: dict = {"disks": None, "pools": [], "services": [], "mdArrays": [], "docker": {}, "system": {}, "ups": None, "completed": False}
         self._slow_at = 0.0
+        self._slow_inflight = False
+        self._slow_thread: threading.Thread | None = None
+        self._slow_ms: int | None = None
+        self._fast: dict | None = None
+        self._fast_ms = 0
+        self.slow_budget = max(6.0, min(25.0, self.smart_interval * 0.6))
 
     def start(self) -> None:
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        thread = self._slow_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
 
     def get_snapshot(self, timeout: float = 3.5) -> dict | None:
         # The first fast snapshot is enough to render CPU/memory/network. Do
@@ -2177,21 +2283,35 @@ class Collector:
         with self._lock:
             return self._snapshot
 
-    def _publish(self, fast: dict, slow: dict, collector_ms: int, full: bool) -> None:
-        history = {
-            "cpu": [item["cpu"] for item in self._history],
-            "memory": [item["memory"] for item in self._history],
-            "arc": [item["arc"] for item in self._history if item.get("arc") is not None],
-            "rx": [item["rx"] for item in self._history],
-            "tx": [item["tx"] for item in self._history],
-        }
-        snapshot = build_snapshot(fast, slow, history, collector_ms)
-        with self._lock:
-            self._snapshot = snapshot
-        if full:
-            self._full_ready.set()
-        else:
+    def _publish(self, fast: dict, slow: dict, collector_ms: int, slow_ms: int | None = None) -> None:
+        with self._publish_lock:
+            with self._history_lock:
+                history_items = list(self._history)
+            history = {
+                "cpu": [item["cpu"] for item in history_items],
+                "memory": [item["memory"] for item in history_items],
+                "arc": [item["arc"] for item in history_items if item.get("arc") is not None],
+                "rx": [item["rx"] for item in history_items],
+                "tx": [item["tx"] for item in history_items],
+            }
+            snapshot = build_snapshot(fast, slow, history, collector_ms, slow_ms)
+            with self._lock:
+                self._snapshot = snapshot
             self._fast_ready.set()
+
+    @staticmethod
+    def _merge_slow(slow: dict, fast: dict) -> dict:
+        """Keep cached SMART/ZFS data but refresh CPU/GPU/network/memory identity."""
+        merged = dict(slow)
+        system = dict(merged.get("system") or {})
+        system["cpu"] = fast["system"].get("cpu")
+        system["gpu"] = fast["system"].get("gpu")
+        system["network"] = fast["system"].get("network")
+        memory = dict(fast["system"].get("memory") or {})
+        memory.update({key: value for key, value in (system.get("memory") or {}).items() if key in ("type", "modules")})
+        system["memory"] = memory
+        merged["system"] = system
+        return merged
 
     def _collect_fast(self) -> dict:
         hostname = socket.gethostname()
@@ -2232,9 +2352,9 @@ class Collector:
             "interval": self.interval,
         }
 
-    def _collect_slow(self, fast: dict) -> dict:
+    def _collect_slow(self, fast: dict, previous_disks: list[dict]) -> dict:
         pools, members = enrich_pools(fast.get("pools", []))
-        disks = collect_disks(members, self._slow.get("disks") or [])
+        disks = collect_disks(members, previous_disks, self.slow_budget)
         services = collect_services()
         md_arrays = collect_mdraid()
         docker = collect_docker()
@@ -2254,38 +2374,68 @@ class Collector:
             "completed": True,
         }
 
+    def _slow_worker(self, fast: dict) -> None:
+        """Collect SMART/ZFS/services in the background so fast snapshots keep flowing."""
+        started = time.monotonic()
+        slow = None
+        try:
+            with self._slow_lock:
+                previous_disks = list(self._slow.get("disks") or [])
+            slow = self._collect_slow(fast, previous_disks)
+            duration = int((time.monotonic() - started) * 1000)
+            with self._slow_lock:
+                self._slow = slow
+                self._slow_at = time.time()
+                self._slow_ms = duration
+                latest = self._fast
+                latest_ms = self._fast_ms
+        except Exception as exc:
+            print("[collector] slow error:", exc, flush=True)
+            with self._slow_lock:
+                self._slow_at = time.time()
+                latest = None
+                duration = None
+        finally:
+            with self._slow_lock:
+                self._slow_inflight = False
+        if slow is not None and latest is not None:
+            try:
+                self._publish(latest, self._merge_slow(slow, latest), latest_ms, slow_ms=duration)
+            except Exception as exc:
+                print("[collector] publish error:", exc, flush=True)
+
     def _run(self) -> None:
         while not self._stop.is_set():
             started = time.monotonic()
             try:
                 fast = self._collect_fast()
                 now = time.time()
-                self._history.append({
-                    "t": now,
-                    "cpu": fast["system"]["cpu"].get("usage"),
-                    "memory": fast["system"]["memory"].get("percent"),
-                    "arc": fast.get("arc", {}).get("hitRate"),
-                    "rx": fast.get("network", {}).get("rxBps"),
-                    "tx": fast.get("network", {}).get("txBps"),
-                })
-                # Publish a fast snapshot immediately so the page can render.
-                self._publish(fast, self._slow, int((time.monotonic() - started) * 1000), full=False)
-                if self._slow.get("disks") is None or (time.time() - self._slow_at) >= self.smart_interval:
-                    slow = self._collect_slow(fast)
-                    self._slow = slow
-                    self._slow_at = time.time()
-                else:
-                    # Merge the latest memory and identity data into cached slow data.
+                with self._history_lock:
+                    self._history.append({
+                        "t": now,
+                        "cpu": fast["system"]["cpu"].get("usage"),
+                        "memory": fast["system"]["memory"].get("percent"),
+                        "arc": fast.get("arc", {}).get("hitRate"),
+                        "rx": fast.get("network", {}).get("rxBps"),
+                        "tx": fast.get("network", {}).get("txBps"),
+                    })
+                fast_ms = int((time.monotonic() - started) * 1000)
+                with self._slow_lock:
                     slow = dict(self._slow)
-                    system = dict(slow.get("system") or {})
-                    system["cpu"] = fast["system"].get("cpu")
-                    system["gpu"] = fast["system"].get("gpu")
-                    system["network"] = fast["system"].get("network")
-                    memory = dict(fast["system"].get("memory") or {})
-                    memory.update({key: value for key, value in (system.get("memory") or {}).items() if key in ("type", "modules")})
-                    system["memory"] = memory
-                    slow["system"] = system
-                self._publish(fast, slow, int((time.monotonic() - started) * 1000), full=True)
+                    self._fast = fast
+                    self._fast_ms = fast_ms
+                    due = slow.get("disks") is None or (now - self._slow_at) >= self.smart_interval
+                    start_slow = due and not self._slow_inflight
+                    if start_slow:
+                        self._slow_inflight = True
+                    slow_ms = self._slow_ms
+                # Publish fast data immediately; cached SMART/ZFS is merged in.
+                slow = self._merge_slow(slow, fast)
+                self._publish(fast, slow, fast_ms, slow_ms=slow_ms)
+                if start_slow:
+                    thread = threading.Thread(target=self._slow_worker, args=(fast,), name="homeport-slow", daemon=True)
+                    self._slow_thread = thread
+                    thread.start()
             except Exception as exc:  # keep the collector alive no matter what
                 print("[collector] error:", exc, flush=True)
             elapsed = time.monotonic() - started
@@ -2300,6 +2450,8 @@ class Collector:
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "HOMEPORT/" + VERSION
     protocol_version = "HTTP/1.1"
+    # Do not let an idle keep-alive client pin a handler thread forever.
+    timeout = 15
 
     def log_message(self, fmt: str, *args) -> None:
         # Keep the journal compact.

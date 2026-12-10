@@ -9,7 +9,7 @@
   <title>HOMEPORT · NAS 状态中心</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="assets/styles.css?v=1.2.6">
+  <link rel="stylesheet" href="assets/styles.css?v=1.2.7">
 </head>
 <body>
   <svg class="svg-sprite" aria-hidden="true" focusable="false">
@@ -148,7 +148,7 @@
           <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
           <span class="refresh-copy">刷新</span>
         </button>
-        <button class="icon-btn" id="themeBtn" type="button" title="切换明暗主题" aria-label="切换明暗主题">
+        <button class="icon-btn" id="themeBtn" type="button" title="切换明暗主题" aria-label="切换明暗主题" aria-pressed="false">
           <svg class="icon theme-icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
           <svg class="icon theme-icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
         </button>
@@ -178,7 +178,7 @@
           </div>
         </div>
 
-        <div class="hero-kpis" aria-label="关键指标">
+        <div class="hero-kpis" role="group" aria-label="关键指标">
           <article class="kpi">
             <div class="kpi-head">
               <span class="kpi-label">CPU 负载</span>
@@ -218,7 +218,8 @@
         </div>
       </section>
 
-      <section class="alerts" id="alertPanel" aria-live="polite" aria-label="告警与检查结果">
+      <div class="sr-only" id="alertAnnouncer" aria-live="polite" aria-atomic="true"></div>
+      <section class="alerts" id="alertPanel" aria-label="告警与检查结果">
         <div class="alert-loading">
           <span class="skeleton skeleton-line"></span>
         </div>
@@ -231,7 +232,7 @@
               <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></span>
               <div>
                 <h2 id="perfTitle">处理器与内存</h2>
-                <p>负载 · 功耗 · 5 分钟趋势</p>
+                <p id="trendWindowNote">负载 · 功耗 · 5 分钟趋势</p>
               </div>
             </div>
             <span class="state-pill" id="perfState">采样中</span>
@@ -302,12 +303,12 @@
               <span>逻辑核心负载</span>
               <span class="muted" id="coreMeta">—</span>
             </div>
-            <div class="core-grid" id="coreGrid" aria-label="各逻辑核心使用率"></div>
+            <div class="core-grid" id="coreGrid" role="group" aria-label="各逻辑核心使用率"></div>
           </div>
 
           <div class="chart-section">
             <div class="section-line">
-              <span>近 5 分钟趋势</span>
+              <span id="trendWindowLabel">近 5 分钟趋势</span>
               <div class="legend">
                 <span class="legend-item"><i class="legend-dot legend-dot--cpu"></i>CPU</span>
                 <span class="legend-item"><i class="legend-dot legend-dot--mem"></i>内存</span>
@@ -355,7 +356,7 @@
             <div class="pool-tabs" id="poolTabs" role="tablist" aria-label="存储池"></div>
           </header>
 
-          <div class="zfs-overview">
+          <div class="zfs-overview" id="poolPanel" role="tabpanel" aria-label="存储池详情">
             <div class="pool-main">
               <div class="pool-headline">
                 <div>
@@ -370,7 +371,7 @@
                   <span>已使用</span>
                 </div>
               </div>
-              <div class="capacity-track" aria-label="存储池容量使用率">
+              <div class="capacity-track" role="group" aria-label="存储池容量使用率">
                 <span class="capacity-fill" id="poolBarUsed" style="width:0%"></span>
                 <span class="capacity-marker" id="poolBarMarker" style="left:0%"></span>
               </div>
@@ -485,7 +486,7 @@
 
           <div class="smart-banner" id="smartBanner" hidden></div>
 
-          <div class="disk-table" role="table" aria-label="硬盘 SMART 状态">
+          <div class="disk-table" role="list" aria-label="硬盘 SMART 状态">
             <div class="disk-head" role="row">
               <span role="columnheader">设备 / 型号</span>
               <span role="columnheader">角色</span>
@@ -503,7 +504,7 @@
 
           <p class="table-note">
             <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-            仅 05/C5/C6、NVMe 0E、备用空间和寿命等关键指标参与告警；CRC 与错误日志在详情中作为历史记录展示。SMART 需要 root 运行 <code>smartctl</code>。
+            仅 05/C5/C6、160/184/187、NVMe 0E 与严重警告、备用空间和寿命等关键指标参与告警；CRC 与错误日志在详情中作为历史记录展示。SMART 需要 root 运行 <code>smartctl</code>。
           </p>
         </article>
 
@@ -575,7 +576,7 @@
       <footer class="site-footer">
         <div>
           <span class="footer-brand">HOMEPORT</span>
-          <span class="footer-copy">NAS 状态中心 · v1.2.6</span>
+          <span class="footer-copy">NAS 状态中心 · v1.2.7</span>
         </div>
         <div class="footer-meta">
           <span id="footerSource">演示数据</span>
@@ -590,7 +591,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="assets/demo-data.js?v=1.2.6"></script>
-  <script src="assets/app.js?v=1.2.6"></script>
+  <script src="assets/demo-data.js?v=1.2.7"></script>
+  <script src="assets/app.js?v=1.2.7"></script>
 </body>
 </html>

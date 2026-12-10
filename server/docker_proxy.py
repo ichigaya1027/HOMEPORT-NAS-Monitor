@@ -21,7 +21,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 DOCKER_SOCKET = "/var/run/docker.sock"
 
 

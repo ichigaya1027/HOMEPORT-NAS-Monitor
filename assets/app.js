@@ -40,7 +40,6 @@
 
   const state = {
     snapshot: null,
-    previous: null,
     mode: "loading",
     demoReason: null,
     refreshSeconds: DEFAULT_REFRESH,
@@ -55,7 +54,8 @@
     chartId: 0,
     toastTimer: null,
     clockTimer: null,
-    offlineTicks: 0
+    offlineTicks: 0,
+    alertSignature: ""
   };
 
   /* ------------------------------------------------------------------ */
@@ -203,29 +203,49 @@
     else if (number(percent, 0) >= warnAt) element.classList.add("is-warning");
   }
 
-  function tempClass(kind, value) {
-    const v = number(value, 0);
-    const limits = kind === "hdd" ? [46, 53] : kind === "nvme" ? [60, 70] : kind === "dimm" ? [80, 85] : kind === "board" ? [60, 70] : [76, 86];
+  const TEMP_LIMITS = {
+    cpu: [80, 90],
+    gpu: [80, 88],
+    hdd: [46, 53],
+    nvme: [70, 80],
+    dimm: [80, 85]
+  };
+
+  function severityClass(severity) {
+    if (severity === "critical") return "is-critical";
+    if (severity === "warning") return "is-warning";
+    return "";
+  }
+
+  function tempClass(kind, value, severity) {
+    if (severity) return severityClass(severity);
+    const limits = TEMP_LIMITS[kind];
+    if (!limits) return "";
+    const v = number(value);
+    if (v === null) return "";
     if (v >= limits[1]) return "is-critical";
     if (v >= limits[0]) return "is-warning";
     return "";
   }
 
-  function voltageClass(value, nominal) {
-    const v = number(value);
+  function diskTempClass(type, value, severity) {
+    if (severity) {
+      if (severity === "critical") return "is-hot";
+      if (severity === "warning") return "is-warm";
+      return "";
+    }
+    const kind = type === "NVMe" ? "nvme" : type === "HDD" ? "hdd" : null;
+    if (!kind) return "";
+    const cls = tempClass(kind, value);
+    return cls === "is-critical" ? "is-hot" : cls === "is-warning" ? "is-warm" : "";
+  }
+
+  function voltageClass(value, nominal) {    const v = number(value);
     const n = number(nominal);
     if (v === null || n === null || n <= 0) return "";
     const deviation = Math.abs(v - n) / n;
     if (deviation >= 0.10) return "is-critical";
     if (deviation >= 0.05) return "is-warning";
-    return "";
-  }
-
-  function diskTempClass(type, value) {
-    const v = number(value, 0);
-    const limits = type === "NVMe" ? [60, 70] : [45, 52];
-    if (v >= limits[1]) return "is-hot";
-    if (v >= limits[0]) return "is-warm";
     return "";
   }
 
@@ -292,11 +312,14 @@
   /* theme                                                              */
   /* ------------------------------------------------------------------ */
 
-  function applyTheme(theme) {
+  function applyTheme(theme, persist) {
     const next = theme === "light" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     const themeColor = document.querySelector('meta[name="theme-color"]');
     if (themeColor) themeColor.setAttribute("content", next === "light" ? "#edf2f8" : "#080d15");
+    const button = $("#themeBtn");
+    if (button) button.setAttribute("aria-pressed", next === "light" ? "true" : "false");
+    if (persist === false) return;
     try {
       localStorage.setItem("homeport-theme", next);
     } catch (error) {
@@ -307,7 +330,7 @@
   function initTheme() {
     const requested = params.get("theme");
     if (requested === "light" || requested === "dark") {
-      applyTheme(requested);
+      applyTheme(requested, false);
       return;
     }
     let stored = null;
@@ -316,7 +339,12 @@
     } catch (error) {
       stored = null;
     }
-    applyTheme(stored === "light" ? "light" : "dark");
+    if (stored === "light" || stored === "dark") {
+      applyTheme(stored);
+      return;
+    }
+    const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    applyTheme(prefersLight ? "light" : "dark", false);
   }
 
   function toggleTheme() {
@@ -447,7 +475,8 @@
     const text = $("#modeBannerText");
     const retry = $("#retryBtn");
     if (!banner || !text || !retry) return;
-    if (state.mode === "demo") {
+    const mode = state.mode;
+    if (mode === "demo") {
       banner.hidden = false;
       if (state.demoReason === "forced" || state.demoReason === "file") {
         text.textContent = "演示模式：当前使用内置示例数据，可预览全部监控项。";
@@ -456,13 +485,41 @@
         text.textContent = "未连接到 NAS 采集服务，当前显示演示数据。";
         retry.hidden = false;
       }
-    } else {
-      banner.hidden = true;
+      return;
     }
+    if (mode === "stale") {
+      const age = Math.max(0, Math.round((Date.now() - state.receivedAt) / 1000));
+      banner.hidden = false;
+      text.textContent = "采集服务暂不可用，页面保留最后同步的数据（" + age + " 秒前），正在自动重试。";
+      retry.hidden = false;
+      setText("heroSourcePill", "实时数据 · 已过期");
+      setText("footerSource", "实时采集 API（已过期）");
+      return;
+    }
+    if (mode === "warming") {
+      banner.hidden = false;
+      text.textContent = "采集器正在预热，CPU / 内存已就绪，SMART 与 ZFS 稍后补齐。";
+      retry.hidden = false;
+      setText("heroSourcePill", "采集器预热中");
+      setText("footerSource", "等待首轮采集");
+      return;
+    }
+    if (mode === "error") {
+      banner.hidden = false;
+      text.textContent = "无法连接采集服务，且没有可用的演示数据。请检查 nas-monitor 服务或网络。";
+      retry.hidden = false;
+      setText("heroSourcePill", "无法连接");
+      setText("footerSource", "采集中断");
+      return;
+    }
+    banner.hidden = true;
   }
 
   async function refreshData(manual) {
-    if (state.fetching) return;
+    if (state.fetching) {
+      if (manual) showToast("正在刷新，请稍候");
+      return;
+    }
     if (forcedDemo) {
       useDemo("forced");
       if (manual) showToast("演示数据已更新");
@@ -492,10 +549,29 @@
         headers: { Accept: "application/json" },
         signal: controller.signal
       });
-      if (!response.ok) throw new Error("HTTP " + response.status);
+      if (!response.ok) {
+        let errorPayload = null;
+        try {
+          errorPayload = await response.json();
+        } catch (error) {
+          errorPayload = null;
+        }
+        if (response.status === 503 && errorPayload && String(errorPayload.error || "").indexOf("warming") >= 0) {
+          if (state.mode === "demo") {
+            state.demoReason = "offline";
+          } else {
+            state.mode = state.snapshot ? "stale" : "warming";
+            state.demoReason = null;
+          }
+          updateModeBanner();
+          updateCountdown();
+          if (manual) showToast("采集器正在预热，稍后自动重试");
+          return;
+        }
+        throw new Error("HTTP " + response.status);
+      }
       const payload = await response.json();
       if (!payload || !payload.meta) throw new Error("invalid payload");
-      window.clearTimeout(timeout);
       state.mode = "live";
       state.demoReason = null;
       state.offlineTicks = 0;
@@ -508,27 +584,36 @@
       updateModeBanner();
       if (manual) showToast("已刷新 · " + formatTime(state.lastSync));
     } catch (error) {
+      if (state.mode === "live" || state.mode === "stale") {
+        state.mode = "stale";
+        if (manual) showToast("刷新失败，保留最后一份实时数据");
+      } else if (state.mode === "demo") {
+        useDemo("offline");
+        if (manual) showToast("仍然无法连接，继续显示演示数据");
+      } else if (window.HOMEPORT_DEMO) {
+        useDemo("offline");
+        if (manual) showToast("连接失败，已切换到演示数据");
+      } else {
+        state.mode = "error";
+        if (manual) showToast("连接失败，请检查服务状态");
+      }
+      updateModeBanner();
+      updateCountdown();
+    } finally {
       window.clearTimeout(timeout);
       state.fetching = false;
       setRefreshing(false);
-      if (window.HOMEPORT_DEMO) {
-        const wasLive = state.mode === "live";
-        useDemo("offline");
-        if (manual || wasLive) showToast("连接失败，已切换到演示数据");
-      }
-      state.fetching = false;
-      setRefreshing(false);
-      return;
     }
-    state.fetching = false;
-    setRefreshing(false);
   }
 
   function setRefreshing(active) {
     const button = $("#refreshBtn");
-    if (!button) return;
-    button.classList.toggle("is-spinning", Boolean(active));
-    button.disabled = Boolean(active);
+    if (button) {
+      button.classList.toggle("is-spinning", Boolean(active));
+      button.disabled = Boolean(active);
+    }
+    const retry = $("#retryBtn");
+    if (retry) retry.disabled = Boolean(active);
   }
 
   function startPolling() {
@@ -558,6 +643,13 @@
     const seconds = Math.max(0, state.countdown);
     if (state.mode === "loading") {
       element.textContent = "正在连接采集服务…";
+    } else if (state.mode === "warming") {
+      element.textContent = "采集器预热中 · " + seconds + "s 后重试";
+    } else if (state.mode === "stale") {
+      const age = Math.max(0, Math.round((Date.now() - state.receivedAt) / 1000));
+      element.textContent = "数据已 " + age + " 秒未更新 · " + seconds + "s 后重试";
+    } else if (state.mode === "error") {
+      element.textContent = "连接失败 · " + seconds + "s 后重试";
     } else if (state.mode === "demo") {
       element.textContent = "演示数据每 " + state.refreshSeconds + " 秒更新 · " + seconds + "s 后刷新";
     } else {
@@ -635,11 +727,11 @@
     if (sourcePill) {
       const primaryPool = snapshot.storage.pools[0];
       sourcePill.className = "pill pill--ghost";
-      sourcePill.textContent = primaryPool ? "ZFS " + poolHealthLabel(primaryPool.health) : (state.mode === "demo" ? "演示数据" : "实时数据");
+      sourcePill.textContent = primaryPool ? "ZFS " + poolHealthLabel(primaryPool.health) : (state.mode === "demo" ? "演示数据" : state.mode === "stale" ? "实时数据 · 已过期" : "实时数据");
     }
 
-    const cpuUsage = number(cpu.usage, 0);
-    const memPercent = number(memory.percent, 0);
+    const cpuUsage = number(cpu.usage);
+    const memPercent = number(memory.percent);
     const arcHit = number(arc.hitRate);
     const maxTemp = number(thermal.max);
     setText("kpiCpu", formatPercent(cpuUsage));
@@ -667,12 +759,28 @@
     setText("kpiTempSub", tempParts.join(" · ") || "无温度传感器");
   }
 
+  function announceAlerts(alerts) {
+    const signature = alerts.length ? alerts.map(function (alert) { return alert.severity + "|" + alert.title; }).join("；") : "ok";
+    if (signature === state.alertSignature) return;
+    state.alertSignature = signature;
+    const announcer = $("#alertAnnouncer");
+    if (!announcer) return;
+    const notable = alerts.slice(0, 2);
+    announcer.textContent = notable.length
+      ? notable.map(function (alert) {
+          const label = alert.severity === "critical" ? "严重" : alert.severity === "warning" ? "注意" : "提示";
+          return label + "：" + alert.title;
+        }).join("；")
+      : "所有关键检查项通过";
+  }
+
   function renderAlerts() {
     const container = $("#alertPanel");
     if (!container) return;
     const alerts = state.snapshot.alerts.slice().sort(function (a, b) {
       return severityRank(b.severity) - severityRank(a.severity);
     });
+    announceAlerts(alerts);
     if (!alerts.length) {
       container.innerHTML =
         '<div class="alert-panel">' +
@@ -723,15 +831,15 @@
   function renderPerformance() {
     const cpu = state.snapshot.system.cpu;
     const memory = state.snapshot.system.memory;
-    const cpuUsage = number(cpu.usage, 0);
-    const memPercent = number(memory.percent, 0);
+    const cpuUsage = number(cpu.usage);
+    const memPercent = number(memory.percent);
 
     setText("cpuUsage", formatPercent(cpuUsage));
     setText("memUsage", formatPercent(memPercent));
     setGauge("cpuGaugeArc", cpuUsage);
     setGauge("memGaugeArc", memPercent);
     gaugeClass("cpuGaugeArc", cpuUsage, 80, 92);
-    gaugeClass("memGaugeArc", memPercent, 82, 93);
+    gaugeClass("memGaugeArc", memPercent, 90, 95);
 
     const cpuCaption = [];
     if (number(cpu.temperature) !== null) cpuCaption.push(cpu.temperature + "°C");
@@ -749,9 +857,9 @@
 
     const status = $("#perfState");
     if (status) {
-      const level = cpuUsage >= 90 ? "is-critical" : cpuUsage >= 75 ? "is-warning" : "is-good";
+      const level = cpuUsage >= 92 ? "is-critical" : cpuUsage >= 80 ? "is-warning" : "is-good";
       status.className = "state-pill " + level;
-      status.textContent = cpuUsage >= 90 ? "高负载" : cpuUsage >= 75 ? "负载偏高" : "运行正常";
+      status.textContent = cpuUsage >= 92 ? "高负载" : cpuUsage >= 80 ? "负载偏高" : "运行正常";
     }
 
     const perCore = Array.isArray(cpu.perCore) ? cpu.perCore : [];
@@ -772,8 +880,8 @@
     }
 
     const history = state.snapshot.history;
-    const cpuHistory = history.cpu.length ? history.cpu : [cpuUsage];
-    const memHistory = history.memory.length ? history.memory : [memPercent];
+    const cpuHistory = history.cpu;
+    const memHistory = history.memory;
     renderLineChart($("#perfChart"), [
       { values: cpuHistory, color: "var(--accent)", fill: true },
       { values: memHistory, color: "var(--blue)", fill: false }
@@ -857,7 +965,8 @@
       }).join("");
     }
     const collector = number(state.snapshot.meta.collectorMs);
-    setText("configFoot", "采集耗时 " + (collector !== null ? collector + " ms" : "—") + " · " + (state.mode === "live" ? "实时数据" : "演示数据"));
+    const slow = number(state.snapshot.meta.slowMs);
+    setText("configFoot", "采集 " + (collector !== null ? collector + " ms" : "—") + (slow !== null ? " · SMART " + slow + " ms" : "") + " · " + (state.mode === "live" ? "实时数据" : state.mode === "stale" ? "数据已过期" : "演示数据"));
   }
 
   /* ------------------------------------------------------------------ */
@@ -875,7 +984,8 @@
           state.selectedPool = pools[0].name;
         }
         tabs.innerHTML = pools.map(function (pool) {
-          return '<button class="pool-tab ' + (pool.name === state.selectedPool ? "is-active" : "") + '" type="button" role="tab" aria-selected="' + (pool.name === state.selectedPool) + '" data-pool="' + escapeHtml(pool.name) + '">' + escapeHtml(pool.name) + "</button>";
+          const active = pool.name === state.selectedPool;
+          return '<button class="pool-tab ' + (active ? "is-active" : "") + '" type="button" role="tab" aria-selected="' + active + '" aria-controls="poolPanel" tabindex="' + (active ? "0" : "-1") + '" data-pool="' + escapeHtml(pool.name) + '">' + escapeHtml(pool.name) + "</button>";
         }).join("");
       } else {
         state.selectedPool = pools[0] ? pools[0].name : null;
@@ -931,11 +1041,17 @@
 
       const scanErrors = pool.scan && number(pool.scan.errors) ? number(pool.scan.errors) : 0;
       const errorText = pool.errors || "暂无错误信息";
-      const clean = /no known data errors|no errors/i.test(errorText) && scanErrors === 0;
+      const poolOnline = String(pool.health || "").toUpperCase() === "ONLINE";
+      const clean = poolOnline && /no known data errors|no errors/i.test(errorText) && scanErrors === 0;
       const note = $("#poolErrors");
       if (note) {
         note.className = "inline-note" + (clean ? "" : " is-warning");
-        const noteText = clean ? "无已知数据错误 · 上次数据校验通过" : scanErrors > 0 ? "上次数据校验发现 " + scanErrors + " 个错误" : errorText;
+        const statusText = pool.status || pool.action || "";
+        const noteText = clean
+          ? "无已知数据错误 · 上次数据校验通过"
+          : scanErrors > 0
+            ? "上次数据校验发现 " + scanErrors + " 个错误"
+            : (statusText || errorText);
         note.innerHTML = icon(clean ? "shield" : "alert") + "<span>" + escapeHtml(noteText) + "</span>";
       }
 
@@ -991,16 +1107,26 @@
     const max = number(thermal.max);
     setText("thermalMax", max === null ? "—" : String(Math.round(max)));
 
-    let level = max === null ? "" : max >= 85 ? "critical" : max >= 70 ? "warning" : "good";
+    let level = "";
+    let levelKnown = false;
     sensors.forEach(function (sensor) {
-      const sensorLevel = tempClass(sensor.kind, sensor.value);
+      const sensorLevel = tempClass(sensor.kind, sensor.value, sensor.severity);
+      if (sensorLevel || sensor.severity || TEMP_LIMITS[sensor.kind]) levelKnown = true;
       if (sensorLevel === "is-critical") level = "critical";
       else if (sensorLevel === "is-warning" && level !== "critical") level = "warning";
     });
+    if (levelKnown && !level) level = "good";
+    if (!levelKnown) {
+      const cpuSeverity = tempClass("cpu", state.snapshot.system.cpu.temperature, state.snapshot.system.cpu.tempSeverity);
+      if (cpuSeverity) {
+        levelKnown = true;
+        level = cpuSeverity === "is-critical" ? "critical" : cpuSeverity === "is-warning" ? "warning" : "good";
+      }
+    }
     const badge = $("#thermalBadge");
     if (badge) {
       badge.className = "state-pill " + (level === "critical" ? "is-critical" : level === "warning" ? "is-warning" : level === "good" ? "is-good" : "");
-      badge.textContent = max === null ? "无数据" : level === "critical" ? "温度过高" : level === "warning" ? "温度偏高" : "温度正常";
+      badge.textContent = !sensors.length ? "无数据" : !levelKnown ? "温度未知" : level === "critical" ? "温度过高" : level === "warning" ? "温度偏高" : "温度正常";
     }
 
     const cpuTemp = number(state.snapshot.system.cpu.temperature);
@@ -1020,7 +1146,7 @@
           const value = number(sensor.value);
           const maxValue = number(sensor.max, 100) || 100;
           const pct = value === null ? 0 : clamp(value / maxValue * 100, 0, 100);
-          const cls = tempClass(sensor.kind, value);
+          const cls = tempClass(sensor.kind, value, sensor.severity);
           const dotClass = cls === "is-critical" ? "is-red" : cls === "is-warning" ? "is-amber" : sensor.kind === "gpu" || sensor.kind === "dimm" ? "is-blue" : "";
           return (
             '<div class="sensor-row">' +
@@ -1135,14 +1261,20 @@
       }
     }
 
-    const signature = disks.map(function (disk) { return disk.id + ":" + disk.smartAvailable; }).join("|");
+    const signature = state.mode + "|" + disks.map(function (disk) {
+      return [
+        disk.id, disk.health, disk.smartAvailable ? 1 : 0, number(disk.temperature),
+        disk.tempSeverity || "", disk.powerOnHours, disk.errorCount, disk.sparePercent,
+        disk.wearPercent, (disk.issues || []).length, (disk.attributes || []).length,
+        disk.role, disk.pool, disk.model, disk.serial, disk.standby ? 1 : 0, disk.smartError
+      ].join(":");
+    }).join("|");
     const focusedDisk = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute("data-disk-id");
     const list = $("#diskList");
     if (!list) return;
 
-    if (signature !== state.diskSignature) {
-      state.diskSignature = signature;
-    }
+    if (signature === state.diskSignature && list.dataset.rendered === "1") return;
+    state.diskSignature = signature;
 
     const html = disks.length ? disks.map(function (disk) {
       const health = DISK_HEALTH[disk.health] || DISK_HEALTH.UNKNOWN;
@@ -1160,14 +1292,14 @@
             ? "SMART 健康状态未知，请展开查看"
             : "关键 SMART 指标异常，请展开查看";
       return (
-        '<div class="disk-wrap" data-disk-wrap="' + escapeHtml(disk.id) + '">' +
+        '<div class="disk-wrap" role="listitem" data-disk-wrap="' + escapeHtml(disk.id) + '">' +
           '<button class="disk-row" type="button" data-disk-id="' + escapeHtml(disk.id) + '" aria-expanded="' + expanded + '" aria-controls="' + escapeHtml(detailId) + '">' +
             '<span class="disk-model">' +
               '<span class="disk-type-icon">' + icon(typeIcon) + "</span>" +
               '<span class="disk-model-copy"><strong>' + escapeHtml(disk.id) + " · " + escapeHtml(disk.model || "Unknown") + "</strong><span>" + escapeHtml((disk.serial || "SN —") + " · " + formatBytes(disk.sizeBytes)) + "</span></span>" +
             "</span>" +
             '<span class="disk-role">' + escapeHtml(disk.role || "—") + "<em>" + escapeHtml(disk.pool || "—") + "</em></span>" +
-            '<span class="disk-temp ' + diskTempClass(disk.type, temp) + '">' + (temp === null ? "—" : Math.round(temp) + "°C") + "</span>" +
+            '<span class="disk-temp ' + diskTempClass(disk.type, temp, disk.tempSeverity) + '">' + (temp === null ? "—" : Math.round(temp) + "°C") + "</span>" +
             '<span class="disk-hours">' + escapeHtml(formatHours(disk.powerOnHours)) + "</span>" +
             '<span class="disk-smart ' + (smartUnavailable ? "is-unknown" : health.cls) + '" title="' + escapeHtml(smartTitle) + '">' + (smartUnavailable ? "不可用" : health.label) + "</span>" +
             '<span class="disk-chevron">' + icon("chevron") + "</span>" +
@@ -1178,6 +1310,7 @@
     }).join("") : '<p class="disk-unavailable">' + (warming ? "正在检测硬盘与 SMART 数据…" : "采集器未返回硬盘信息。请确认 lsblk 与 smartctl 可用。") + "</p>";
 
     list.innerHTML = html;
+    list.dataset.rendered = "1";
 
     if (focusedDisk) {
       const row = $$(".disk-row", list).find(function (button) { return button.getAttribute("data-disk-id") === focusedDisk; });
@@ -1188,10 +1321,6 @@
   function smartCodeBadge(code) {
     if (!code) return "";
     return '<span class="smart-code">' + escapeHtml(code) + "</span>";
-  }
-
-  function smartItemText(item) {
-    return (item.code ? item.code + " " : "") + item.name + " = " + formatRaw(item.raw);
   }
 
   function diskDetailHtml(disk) {
@@ -1312,20 +1441,25 @@
         setText("opticalTemp", otemp === null ? "温度 —" : "温度 " + otemp.toFixed(1) + "°C");
         setText("opticalTx", "TX " + (otx === null ? "—" : otx.toFixed(1) + " dBm"));
         setText("opticalRx", "RX " + (orx === null ? "—" : orx.toFixed(1) + " dBm"));
-        opticalRow.className = "optical-row" + (otemp !== null && otemp >= 65 || orx !== null && orx < -14 ? " is-warning" : "");
+        let opticalLevel = "";
+        if (orx !== null && orx < -18) opticalLevel = "critical";
+        else if (otemp !== null && otemp >= 75) opticalLevel = "critical";
+        else if (orx !== null && orx < -14) opticalLevel = "warning";
+        else if (otemp !== null && otemp >= 65) opticalLevel = "warning";
+        opticalRow.className = "optical-row" + (opticalLevel ? " is-" + opticalLevel : "");
       }
     }
 
     const networkState = $("#networkState");
     if (networkState) {
-      const up = network && String(network.operstate || "up").toLowerCase() === "up";
-      networkState.className = "state-pill " + (up ? "is-good" : "is-critical");
-      networkState.textContent = up ? "已连接" : "链路断开";
+      const up = network && network.iface ? String(network.operstate || "up").toLowerCase() === "up" : null;
+      networkState.className = "state-pill " + (up === null ? "" : up ? "is-good" : "is-critical");
+      networkState.textContent = up === null ? "未知" : up ? "已连接" : "链路断开";
     }
 
     const history = state.snapshot.history;
-    const rxHistory = history.rx.length ? history.rx : [rx || 0];
-    const txHistory = history.tx.length ? history.tx : [tx || 0];
+    const rxHistory = history.rx;
+    const txHistory = history.tx;
     const peak = Math.max.apply(null, rxHistory.concat(txHistory).concat([1]));
     renderLineChart($("#netChart"), [
       { values: rxHistory, color: "var(--accent)", fill: true },
@@ -1391,7 +1525,7 @@
     const list = $("#serviceList");
     if (!list) return;
     if (!services.length) {
-      list.innerHTML = '<p class="disk-unavailable">采集器未配置服务监控。可在启动参数中设置 NAS_SERVICES。</p>';
+      list.innerHTML = '<p class="disk-unavailable">采集器未配置服务监控。可在启动参数中设置 NAS_MONITOR_SERVICES。</p>';
       return;
     }
     list.innerHTML = services.map(function (service) {
@@ -1409,10 +1543,14 @@
 
   function renderFooter() {
     const meta = state.snapshot.meta;
-    setText("footerSource", state.mode === "live" ? "实时采集 API" : "演示数据");
+    setText("footerSource", state.mode === "live" ? "实时采集 API" : state.mode === "stale" ? "实时采集 API（已过期）" : state.mode === "demo" ? "演示数据" : "实时采集 API");
     setText("lastUpdated", "最后同步 " + formatTime(state.lastSync));
+    const minutes = Math.max(1, Math.round(state.refreshSeconds));
+    setText("trendWindowLabel", "近 " + minutes + " 分钟趋势");
+    setText("trendWindowNote", "负载 · 功耗 · " + minutes + " 分钟趋势");
     const collector = number(meta.collectorMs);
-    setText("collectorMeta", (collector !== null ? "采集耗时 " + collector + " ms" : "采集耗时 —") + " · 每 " + state.refreshSeconds + " 秒刷新");
+    const slow = number(meta.slowMs);
+    setText("collectorMeta", (collector !== null ? "采集耗时 " + collector + " ms" : "采集耗时 —") + (slow !== null ? " · SMART " + slow + " ms" : "") + " · 每 " + state.refreshSeconds + " 秒刷新");
     updateCountdown();
   }
 
@@ -1458,6 +1596,11 @@
     const gradients = seriesHtml.map(function (item) { return item.gradient; }).join("");
     const areas = seriesHtml.map(function (item) { return item.area; }).join("");
     const lines = seriesHtml.map(function (item) { return item.line; }).join("");
+    const markers = series.map(function (item) {
+      if (item.values.length !== 1) return "";
+      const value = number(item.values[0], min) || min;
+      return '<circle cx="' + (width / 2).toFixed(2) + '" cy="' + y(value).toFixed(2) + '" r="2.8" fill="' + item.color + '"></circle>';
+    }).join("");
 
     container.setAttribute("role", "img");
     container.setAttribute("aria-label", opts.label || "趋势图");
@@ -1465,7 +1608,7 @@
       '<svg viewBox="0 0 ' + width + " " + height + '" preserveAspectRatio="none" aria-hidden="true">' +
         "<defs>" + gradients + "</defs>" +
         '<g class="chart-grid">' + gridLines + "</g>" +
-        areas + lines +
+        areas + lines + markers +
       "</svg>";
   }
 
@@ -1544,6 +1687,19 @@
         state.selectedPool = tab.getAttribute("data-pool");
         renderZfs();
       });
+      poolTabs.addEventListener("keydown", function (event) {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        const tabs = $$(".pool-tab", poolTabs);
+        if (!tabs.length) return;
+        event.preventDefault();
+        const current = tabs.findIndex(function (tab) { return tab.classList.contains("is-active"); });
+        const step = event.key === "ArrowRight" ? 1 : -1;
+        const next = (current + step + tabs.length) % tabs.length;
+        state.selectedPool = tabs[next].getAttribute("data-pool");
+        renderZfs();
+        const active = $$(".pool-tab", poolTabs).find(function (tab) { return tab.classList.contains("is-active"); });
+        if (active) active.focus();
+      });
     }
 
     window.addEventListener("resize", function () {
@@ -1551,8 +1707,8 @@
       state.resizeTimer = window.setTimeout(function () {
         if (state.snapshot) {
           renderLineChart($("#perfChart"), [
-            { values: state.snapshot.history.cpu.length ? state.snapshot.history.cpu : [number(state.snapshot.system.cpu.usage, 0)], color: "var(--accent)", fill: true },
-            { values: state.snapshot.history.memory.length ? state.snapshot.history.memory : [number(state.snapshot.system.memory.percent, 0)], color: "var(--blue)", fill: false }
+            { values: state.snapshot.history.cpu, color: "var(--accent)", fill: true },
+            { values: state.snapshot.history.memory, color: "var(--blue)", fill: false }
           ], { min: 0, max: 100, grid: [25, 50, 75], label: "CPU 与内存使用率趋势" });
         }
       }, 150);
@@ -1565,6 +1721,12 @@
     bindEvents();
     startPolling();
     if (forcedDemo) {
+      if (!window.HOMEPORT_DEMO) {
+        state.mode = "error";
+        updateModeBanner();
+        updateCountdown();
+        return;
+      }
       state.mode = "demo";
       state.demoReason = "forced";
       state.snapshot = normalizeSnapshot(window.HOMEPORT_DEMO.snapshot());
