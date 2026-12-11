@@ -17,11 +17,12 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.8"
+VERSION = "1.2.9"
 DOCKER_SOCKET = "/var/run/docker.sock"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
@@ -122,6 +123,12 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=2377)
     args = parser.parse_args()
+    loopback = args.host in ("localhost", "::1") or args.host.startswith("127.")
+    if not loopback and os.environ.get("NAS_MONITOR_DOCKER_ALLOW_REMOTE") != "1":
+        parser.error(
+            "refusing to listen on non-loopback host %r; "
+            "set NAS_MONITOR_DOCKER_ALLOW_REMOTE=1 only if you really need remote access" % args.host
+        )
     server = ThreadingHTTPServer((args.host, args.port), ProxyHandler)
     server.daemon_threads = True
     print("HOMEPORT Docker proxy %s on %s:%d" % (VERSION, args.host, args.port), flush=True)

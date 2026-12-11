@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
-| 适用版本 | v1.2.8 |
+| 适用版本 | v1.2.9 |
 | 更新日期 | 2026-12-11 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
@@ -222,7 +222,7 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 方式二：使用离线发布包
 
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.8.zip
+unzip HOMEPORT-NAS-Monitor-v1.2.9.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 ```
@@ -272,7 +272,7 @@ cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 
-不要只覆盖文件：v1.2.8 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
+不要只覆盖文件：v1.2.9 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
 
 ---
 
@@ -596,9 +596,10 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 | v1.2.6 | 2026-12-10 | 冷启动先返回快照；SATA SMART 使用 `-n standby,0` 并复用待机盘缓存；Docker 代理关闭 keep-alive；安装脚本拒绝 `..`；systemd 增加 ZFS 导入顺序、`MemoryMax=256M`、`SyslogIdentifier` 和 ACL 沙盒 |
 | v1.2.7 | 2026-12-11 | 安装脚本账户校验并写入自定义账户 unit；SMART/ZFS 后台采集、时间预算与 `-d` 透传缓存；降级池告警改用 `status/action`；HTTP 空闲连接超时；前端保留最后实时数据并区分预热/离线；温度等级由后端统一；硬盘列表增量更新 |
 | v1.2.8 | 2026-12-11 | Docker 代理响应上限提升到 8 MB，区分截断 / 无效 JSON / HTTP 错误并在 `finally` 关闭连接；`read_int` 改为整型优先；前端初始化 `resizeTimer` |
+| v1.2.9 | 2026-12-11 | 原地安装要求目录由 root 管理且不可被组/其他用户写入；权限加固只作用于 HOMEPORT 管理文件；服务账户辅助组白名单；Docker 代理拒绝非回环监听 |
 
 > v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。
 
 ---
 
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.8</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.9</div>

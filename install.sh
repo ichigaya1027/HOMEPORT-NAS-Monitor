@@ -14,6 +14,7 @@ MONITOR_USER="${NAS_MONITOR_USER:-homeport}"
 DOCKER_PROXY_USER="${NAS_MONITOR_DOCKER_USER:-homeport-docker}"
 DOCKER_PROXY_ENABLED="${INSTALL_DOCKER_PROXY:-1}"
 NVME_SMART_ENABLED="${INSTALL_NVME_SMART:-0}"
+MANAGED_PATHS=(index.html manifest.webmanifest assets server systemd README.md docs examples install.sh)
 
 die() {
   echo "$*" >&2
@@ -46,12 +47,35 @@ validate_account() {
   fi
 }
 
+# 服务账户只允许主组 + 明确需要的辅助组；复用账户时防止残留 sudo/disk/adm 等高权限组。
+validate_groups() {
+  local name="$1" role="$2"
+  shift 2
+  local allowed=" $* "
+  if ! getent passwd "${name}" >/dev/null 2>&1; then
+    return
+  fi
+  local group
+  local unexpected=()
+  while IFS= read -r group; do
+    [[ -n "${group}" ]] || continue
+    if [[ "${allowed}" != *" ${group} "* ]]; then
+      unexpected+=("${group}")
+    fi
+  done < <(id -nG "${name}" 2>/dev/null | tr ' ' '\n')
+  if (( ${#unexpected[@]} > 0 )); then
+    die "${role}账户 ${name} 存在非预期辅助组：${unexpected[*]}。请先移除这些组后再安装。"
+  fi
+}
+
 if [[ "${DOCKER_PROXY_USER}" == "${MONITOR_USER}" ]]; then
   echo "Docker 代理账户不能与监控账户相同，否则代理隔离失效。" >&2
   exit 1
 fi
 validate_account "${MONITOR_USER}" "监控"
 validate_account "${DOCKER_PROXY_USER}" "Docker 代理"
+validate_groups "${MONITOR_USER}" "监控" "${MONITOR_USER}" video render
+validate_groups "${DOCKER_PROXY_USER}" "Docker 代理" "${DOCKER_PROXY_USER}"
 
 # 拒绝会破坏 sed 模板、systemd 单元或 cp 语义的目标路径。
 if [[ "${TARGET_DIR}" != /* || "${TARGET_DIR}" == "/" ]]; then
@@ -154,14 +178,32 @@ done
 
 echo "==> 安装文件到 ${TARGET_DIR}"
 install -d "${TARGET_DIR}"
-if [[ "${SOURCE_DIR}" != "${TARGET_DIR}" ]]; then
+if [[ "${SOURCE_DIR}" == "${TARGET_DIR}" ]]; then
+  # 原地安装时跳过复制，但仍要求目录由 root 管理且不可被组/其他用户写入。
+  TARGET_OWNER="$(stat -c '%U' "${TARGET_DIR}" 2>/dev/null || true)"
+  TARGET_MODE="$(stat -c '%a' "${TARGET_DIR}" 2>/dev/null || true)"
+  if [[ "${TARGET_OWNER}" != "root" ]]; then
+    die "源码目录与安装目录相同，但目录不属于 root：${TARGET_DIR}"
+  fi
+  if [[ -n "${TARGET_MODE}" ]] && (( (8#${TARGET_MODE: -3} & 8#022) != 0 )); then
+    die "源码目录与安装目录相同，但目录可被组或其他用户写入：${TARGET_DIR}（模式 ${TARGET_MODE}）"
+  fi
+else
   cp -a "${SOURCE_DIR}/index.html" "${SOURCE_DIR}/manifest.webmanifest" \
     "${SOURCE_DIR}/assets" "${SOURCE_DIR}/server" "${SOURCE_DIR}/systemd" \
     "${SOURCE_DIR}/README.md" "${SOURCE_DIR}/docs" "${SOURCE_DIR}/examples" \
     "${SOURCE_DIR}/install.sh" "${TARGET_DIR}/"
-  chown -R root:root "${TARGET_DIR}"
-  chmod -R u=rwX,go=rX "${TARGET_DIR}"
 fi
+# 只加固 HOMEPORT 管理的文件，不递归 chown/chmod 管理员放在同目录的自定义文件。
+chown root:root "${TARGET_DIR}"
+chmod 755 "${TARGET_DIR}"
+for managed in "${MANAGED_PATHS[@]}"; do
+  if [[ -e "${TARGET_DIR}/${managed}" ]]; then
+    chown -R root:root "${TARGET_DIR}/${managed}"
+    chmod -R u=rwX,go=rX "${TARGET_DIR}/${managed}"
+  fi
+done
+chmod 755 "${TARGET_DIR}/install.sh" 2>/dev/null || true
 
 echo "==> 安装 systemd 服务"
 sed -e "s|/opt/nas-monitor|${TARGET_DIR}|g" \

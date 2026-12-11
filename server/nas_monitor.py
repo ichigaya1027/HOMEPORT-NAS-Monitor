@@ -48,7 +48,7 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
-VERSION = "1.2.8"
+VERSION = "1.2.9"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
 DOCKER_MAX_RESPONSE = 8 * 1024 * 1024

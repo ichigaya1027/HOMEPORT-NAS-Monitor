@@ -4,6 +4,8 @@
 
 > 完整使用与部署文档：[Markdown](docs/HOMEPORT-使用说明.md) · [HTML](docs/HOMEPORT-使用说明.html)
 
+> **v1.2.9**：原地安装要求目录由 root 管理且不可被组/其他用户写入；权限加固只作用于 HOMEPORT 管理文件，不再递归 chown/chmod 整个目录；服务账户增加辅助组白名单；Docker 代理拒绝非回环监听（`NAS_MONITOR_DOCKER_ALLOW_REMOTE=1` 可显式覆盖）。
+
 > **v1.2.8**：Docker 代理响应上限提升到 8 MB，区分截断 / 无效 JSON / HTTP 错误并在 `finally` 关闭 socket；`read_int` 改为整型优先；前端补齐 `resizeTimer` 初始化。
 
 > **v1.2.7**：安装脚本增加账户安全校验并把自定义监控账户写入 systemd 单元；SMART/ZFS 慢采集移入后台线程，增加单轮时间预算与 `-d` 透传类型缓存；降级池告警改用 `status/action`；HTTP 空闲连接 15 秒超时；前端失败时保留最后一份实时数据、区分预热与离线；温度等级由后端统一输出；硬盘列表增量更新；无障碍与文档修正。
@@ -146,6 +148,7 @@ sudo ethtool -m <iface>
 - `homeport-docker-proxy.service` 以系统账户 **`homeport-docker`** 运行，`CapabilityBoundingSet` 为空
 - `homeport-docker-acl.service` 只做一件事：给 `/run/docker.sock` 增加 `u:homeport-docker:rw` ACL
 - 代理只监听 `127.0.0.1:2377`
+- 代理默认只接受回环地址；`--host` 设为非回环时会拒绝启动，除非显式设置 `NAS_MONITOR_DOCKER_ALLOW_REMOTE=1`
 - 只允许 `GET /containers/json?all=1`
 - 只返回容器名称和状态，拒绝 start / stop / exec / logs 等路径
 
@@ -308,7 +311,7 @@ http://<NAS-IP>:8090/
 
 ### 3. 从旧版本升级
 
-v1.2.8 修正 Docker 代理的响应上限、异常分类与连接关闭，并把 `read_int` 改成整型优先。v1.2.7 增加安装账户校验、后台 SMART/ZFS 采集、降级池告警文案、HTTP 超时、前端 stale 数据保留与统一温度等级。v1.2.6 增加冷启动快速快照、SATA 待机盘缓存、Docker 代理短连接、`..` 路径拒绝和 systemd 的 ZFS 顺序/内存限制。v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
+v1.2.9 收紧安装权限边界：原地安装要求 root 所有且不可被组/其他用户写入，权限加固只作用于项目文件，服务账户检查辅助组；Docker 代理拒绝非回环监听。v1.2.8 修正 Docker 代理的响应上限、异常分类与连接关闭，并把 `read_int` 改成整型优先。v1.2.7 增加安装账户校验、后台 SMART/ZFS 采集、降级池告警文案、HTTP 超时、前端 stale 数据保留与统一温度等级。v1.2.6 增加冷启动快速快照、SATA 待机盘缓存、Docker 代理短连接、`..` 路径拒绝和 systemd 的 ZFS 顺序/内存限制。v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
 
 ```bash
 cd HOMEPORT-NAS-Monitor
