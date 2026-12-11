@@ -21,8 +21,9 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.7"
+VERSION = "1.2.8"
 DOCKER_SOCKET = "/var/run/docker.sock"
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -70,19 +71,35 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if query.get("all", ["1"])[0] not in ("1", "true"):
             self._json(400, {"error": "all=1 is required"})
             return
+        connection = None
         try:
             connection = UnixHTTPConnection(DOCKER_SOCKET, timeout=5)
             connection.request("GET", "/containers/json?all=1")
             response = connection.getresponse()
-            raw = response.read(2 * 1024 * 1024)
-            connection.close()
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                self._json(502, {"error": "docker API response exceeds " + str(MAX_RESPONSE_BYTES) + " bytes"})
+                return
             if response.status != 200:
                 self._json(502, {"error": "docker API returned HTTP " + str(response.status)})
                 return
-            data = json.loads(raw)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                self._json(502, {"error": "docker API returned invalid JSON"})
+                return
+        except http.client.HTTPException as exc:
+            self._json(502, {"error": "docker API response error: " + str(exc)})
+            return
+        except OSError as exc:
             self._json(503, {"error": "docker socket unavailable: " + str(exc)})
             return
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
 
         minimal = []
         if isinstance(data, list):

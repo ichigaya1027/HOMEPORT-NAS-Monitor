@@ -54,6 +54,7 @@
     chartId: 0,
     toastTimer: null,
     clockTimer: null,
+    resizeTimer: null,
     offlineTicks: 0,
     alertSignature: ""
   };

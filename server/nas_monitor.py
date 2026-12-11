@@ -48,9 +48,10 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
-VERSION = "1.2.7"
+VERSION = "1.2.8"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
+DOCKER_MAX_RESPONSE = 8 * 1024 * 1024
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
 
 DEFAULT_SERVICES = [
@@ -187,9 +188,12 @@ def read_int(path: str | Path) -> int | None:
     if not text:
         return None
     try:
-        return int(float(text))
+        return int(text)
     except (TypeError, ValueError):
-        return None
+        try:
+            return int(float(text))
+        except (TypeError, ValueError):
+            return None
 
 
 def as_int(value, default=None):
@@ -1810,11 +1814,25 @@ def collect_docker() -> dict:
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(api + "/containers/json?all=1", timeout=4) as response:
-            payload = json.loads(response.read(2 * 1024 * 1024))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            raw = response.read(DOCKER_MAX_RESPONSE + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return {
             "available": False,
             "error": "Docker 只读接口不可用：" + str(exc),
+            "containers": [],
+        }
+    if len(raw) > DOCKER_MAX_RESPONSE:
+        return {
+            "available": False,
+            "error": "Docker 只读接口响应过大（超过 " + str(DOCKER_MAX_RESPONSE) + " 字节）",
+            "containers": [],
+        }
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        return {
+            "available": False,
+            "error": "Docker 只读接口返回无效 JSON：" + str(exc),
             "containers": [],
         }
     containers = []
