@@ -2475,6 +2475,14 @@ class MonitorHandler(BaseHTTPRequestHandler):
         # Keep the journal compact.
         print("%s - %s" % (self.address_string(), fmt % args), flush=True)
 
+    def log_error(self, fmt: str, *args) -> None:
+        # An HTTP/1.1 keep-alive connection idling past our 15s timeout is
+        # expected; BaseHTTPRequestHandler logs it as an error and would flood
+        # the journal. Suppress only this well-known case.
+        if fmt == "Request timed out: %r" and args and isinstance(args[0], TimeoutError):
+            return
+        super().log_error(fmt, *args)
+
     def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
