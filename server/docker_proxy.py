@@ -22,7 +22,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.9"
+VERSION = "1.2.10"
 DOCKER_SOCKET = "/var/run/docker.sock"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 

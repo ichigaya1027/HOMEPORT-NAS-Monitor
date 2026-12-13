@@ -886,7 +886,7 @@
     renderLineChart($("#perfChart"), [
       { values: cpuHistory, color: "var(--accent)", fill: true },
       { values: memHistory, color: "var(--blue)", fill: false }
-    ], { min: 0, max: 100, grid: [25, 50, 75], label: "CPU 与内存使用率趋势" });
+    ], { min: 0, max: 100, grid: [0.25, 0.5, 0.75], label: "CPU 与内存使用率趋势" });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1710,7 +1710,7 @@
           renderLineChart($("#perfChart"), [
             { values: state.snapshot.history.cpu, color: "var(--accent)", fill: true },
             { values: state.snapshot.history.memory, color: "var(--blue)", fill: false }
-          ], { min: 0, max: 100, grid: [25, 50, 75], label: "CPU 与内存使用率趋势" });
+          ], { min: 0, max: 100, grid: [0.25, 0.5, 0.75], label: "CPU 与内存使用率趋势" });
         }
       }, 150);
     });
