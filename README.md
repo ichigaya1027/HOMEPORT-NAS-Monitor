@@ -533,6 +533,7 @@ nas-monitor/
 ├── examples/nginx.conf
 ├── docs/                       # 桌面 / 手机 / 浅色预览图
 ├── install.sh
+├── LICENSE
 └── README.md
 ```
 
@@ -575,3 +576,9 @@ HOMEPORT 的起点很小：梁圣给了 6 块钱，于是决定搞个大的。�
 - **项目发起人（Arisa）**：需求设计、协调、测试与最终决策。
 
 具体版本和贡献范围以实际记录为准。
+
+## 许可证
+
+本项目以 [MIT License](LICENSE) 发布，Copyright (c) 2026 ichigaya1027。
+
+可以自由使用、修改、分发和商用，保留版权声明与许可声明即可。
