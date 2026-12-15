@@ -2766,9 +2766,15 @@ html[data-theme="light"] .capacity-track {
 }
 
 .table-note .icon {
+  flex: none;
   width: 12px;
   height: 12px;
   margin-top: 1px;
+}
+
+.table-note-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .table-note code {
