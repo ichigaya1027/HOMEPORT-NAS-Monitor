@@ -1012,7 +1012,7 @@ def collect_gpu() -> dict | None:
             product_name = read_text(card / "product_name")
         if vendor_id == "0x1002":
             vendor = "AMD"
-            fallback_name = "AMD Radeon 独立显卡"
+            fallback_name = "AMD 独立显卡"
             is_discrete = total is not None and total >= 1_500_000_000
             score = 3 + (1 if total and total > 0 else 0)
         elif vendor_id == "0x8086":
