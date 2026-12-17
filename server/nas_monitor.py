@@ -2069,7 +2069,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
         if health and health != "ONLINE":
             alerts.append({
                 "severity": "critical" if health == "FAILED" else "warning",
-                "title": "系统盘阵列 " + str(array.get("name")) + " " + ("故障" if health == "FAILED" else "降级"),
+                "title": "磁盘阵列 " + str(array.get("name")) + " " + ("故障" if health == "FAILED" else "降级"),
                 "detail": "RAID 状态 " + str(array.get("active")) + "/" + str(array.get("total")) + "，请检查 mdadm。",
                 "source": "STORAGE",
             })

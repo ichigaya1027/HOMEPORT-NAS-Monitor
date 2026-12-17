@@ -49,7 +49,7 @@
 
 > 硬盘温度仍保留在下方“硬盘健康”详情和温度告警中；温度卡片不再重复显示“硬盘最高”。
 | 供电与功耗 | 主板 +3.3V / +5V / +12V / Vcore，CPU 封装 RAPL 功耗，GPU 功耗与占用 |
-| 系统盘阵列 | mdadm RAID 健康、成员数、重建进度、SSD 寿命消耗 |
+| 磁盘阵列 | mdadm RAID 健康、成员数、重建进度、SSD 寿命消耗 |
 | 网络与服务 | 25G 链路速率、光模块温度 / TX / RX 光功率、接口 / IP、SMB / NFS / Plex / Tailscale 状态 |
 | Docker | 容器名称与运行状态（只读列表，不显示日志，也不提供操作） |
 | 机器配置 | CPU、NVIDIA / AMD / Intel 显卡、内存、主板、Debian、内核、ZFS、网卡 |
@@ -129,7 +129,7 @@ sensors | grep -i -A2 'jc42\|dimm'
 - **Intel 独显**：`xe` / `i915` DRM / hwmon，读取温度、功耗、占用、显存
 - 多显卡时优先选择独显；AMD / Intel 没有统一的编码器占用接口时，编解码显示“—”
 
-### 系统盘阵列
+### 磁盘阵列
 
 读取 `/proc/mdstat` 和 `/sys/block/md*/md`，监控 mdadm RAID 健康、`2/2` 成员数、重建进度，并从成员硬盘的 SMART 中汇总 SSD 寿命消耗。降级或故障会进入顶部告警。
 
@@ -388,7 +388,7 @@ sudo NAS_MONITOR_SERVICES="SMB:smbd,NFS:nfs-server,Docker:docker,Plex:plexmedias
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
-| 系统盘阵列 | `/proc/mdstat`、`/sys/block/md*/md` |
+| 磁盘阵列 | `/proc/mdstat`、`/sys/block/md*/md` |
 | 光模块 | `ethtool -m <iface>`，链路速率来自 sysfs |
 | 服务 | `systemctl show` |
 | Docker | `homeport-docker-proxy` 的只读容器列表接口 |

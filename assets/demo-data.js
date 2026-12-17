@@ -188,7 +188,7 @@
     },
     {
       id: "sdg", model: "INTEL SSDSC2KB960G8", serial: "PHYS12340001", firmware: "XCV10132",
-      type: "SSD", size: 960 * 1024 ** 3, temp: 31, hours: 21040, role: "md0 · 系统盘 1",
+      type: "SSD", size: 960 * 1024 ** 3, temp: 31, hours: 21040, role: "md0 · 阵列成员 1",
       pool: "md0", health: "PASSED", smartPassed: true, errorCount: 0,
       sparePercent: 100, spareThresholdPercent: 10, wearPercent: 4,
       attrs: [
@@ -204,7 +204,7 @@
     },
     {
       id: "sdh", model: "INTEL SSDSC2KB960G8", serial: "PHYS12340002", firmware: "XCV10132",
-      type: "SSD", size: 960 * 1024 ** 3, temp: 32, hours: 21040, role: "md0 · 系统盘 2",
+      type: "SSD", size: 960 * 1024 ** 3, temp: 32, hours: 21040, role: "md0 · 阵列成员 2",
       pool: "md0", health: "PASSED", smartPassed: true, errorCount: 0,
       sparePercent: 100, spareThresholdPercent: 10, wearPercent: 5,
       attrs: [
