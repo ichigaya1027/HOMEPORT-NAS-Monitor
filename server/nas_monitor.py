@@ -36,6 +36,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -53,6 +54,11 @@ DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
 DOCKER_MAX_RESPONSE = 8 * 1024 * 1024
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+NOTIFY_REPEAT_SECONDS = 6 * 60 * 60
+NOTIFY_DAILY_HOUR = 8
+NOTIFY_RETRY_SECONDS = 60
+NOTIFY_TEXT_LIMIT = 1900
+NOTIFY_SEVERITIES = ("warning", "critical")
 
 DEFAULT_SERVICES = [
     ("SMB", "smbd"),
@@ -1941,6 +1947,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "存储池 " + str(pool.get("name")) + " 状态 " + health_label,
                 "detail": pool_alert_detail(pool),
                 "source": "ZFS",
+                "key": "zfs:pool:" + str(pool.get("name")) + ":health",
             })
         capacity = as_float(pool.get("capacity"), 0) or 0
         if capacity >= 95:
@@ -1949,6 +1956,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "存储池 " + str(pool.get("name")) + " 容量告急",
                 "detail": "已使用 " + str(pool.get("capacity")) + "%，ZFS 写入性能可能下降。",
                 "source": "ZFS",
+                "key": "zfs:pool:" + str(pool.get("name")) + ":capacity",
             })
         elif capacity >= 85:
             alerts.append({
@@ -1956,6 +1964,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "存储池 " + str(pool.get("name")) + " 容量超过 85%",
                 "detail": "已使用 " + str(pool.get("capacity")) + "%，建议清理或扩容。",
                 "source": "ZFS",
+                "key": "zfs:pool:" + str(pool.get("name")) + ":capacity",
             })
         scan = pool.get("scan") or {}
         scan_errors = as_int(scan.get("errors"), 0) or 0
@@ -1966,6 +1975,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "存储池 " + str(pool.get("name")) + " " + scan_label + "发现错误",
                 "detail": "上次" + scan_label + "报告 " + str(scan_errors) + " 个错误。",
                 "source": "ZFS",
+                "key": "zfs:pool:" + str(pool.get("name")) + ":scan",
             })
 
     for disk in storage.get("disks", []):
@@ -1983,6 +1993,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "硬盘 " + str(disk.get("id")) + " 出现严重 SMART 异常",
                 "detail": detail,
                 "source": "SMART",
+                "key": "smart:disk:" + str(disk.get("id")),
             })
         elif issues:
             alerts.append({
@@ -1994,6 +2005,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                     for issue in issues[:3]
                 ),
                 "source": "SMART",
+                "key": "smart:disk:" + str(disk.get("id")),
             })
 
     disks = storage.get("disks") or []
@@ -2003,6 +2015,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             "title": "正在读取 SMART / ZFS 数据",
             "detail": "CPU、内存和温度已可用，慢速指标会在首次采集完成后补齐。",
             "source": "SYSTEM",
+            "key": "system:warming",
         })
     elif not storage.get("pools"):
         alerts.append({
@@ -2010,6 +2023,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             "title": "未检测到 ZFS 存储池",
             "detail": "请确认 zpool 可用，并且采集器有权读取 ZFS 状态。",
             "source": "ZFS",
+            "key": "zfs:no-pools",
         })
     if not disks and not warming:
         alerts.append({
@@ -2017,6 +2031,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             "title": "未获取到硬盘 SMART 数据",
             "detail": "请确认 lsblk 与 smartctl 已安装，并检查执行权限。",
             "source": "SMART",
+            "key": "smart:no-data",
         })
     elif disks:
         unavailable = [disk for disk in disks if disk.get("smartAvailable") is False and not disk.get("standby")]
@@ -2026,6 +2041,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "部分硬盘 SMART 数据不可用",
                 "detail": "，".join(str(disk.get("id")) for disk in unavailable[:4]) + "：请检查 smartctl 权限、USB/RAID 透传或设备是否启用 SMART。",
                 "source": "SMART",
+                "key": "smart:unavailable",
             })
     sensors = snapshot.get("thermal", {}).get("sensors") or []
     if not sensors and not warming:
@@ -2034,22 +2050,23 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             "title": "未检测到温度传感器",
             "detail": "请加载 coretemp / k10temp / nct6775 等 hwmon 驱动。",
             "source": "THERMAL",
+            "key": "thermal:no-sensors",
         })
 
     cpu_temp = system.get("cpu", {}).get("temperature")
     if cpu_temp is not None:
         if cpu_temp >= 90:
-            alerts.append({"severity": "critical", "title": "CPU 温度过高", "detail": "当前 " + str(round(cpu_temp)) + "°C，请检查散热。", "source": "THERMAL"})
+            alerts.append({"severity": "critical", "title": "CPU 温度过高", "detail": "当前 " + str(round(cpu_temp)) + "°C，请检查散热。", "source": "THERMAL", "key": "thermal:cpu"})
         elif cpu_temp >= 80:
-            alerts.append({"severity": "warning", "title": "CPU 温度偏高", "detail": "当前 " + str(round(cpu_temp)) + "°C。", "source": "THERMAL"})
+            alerts.append({"severity": "warning", "title": "CPU 温度偏高", "detail": "当前 " + str(round(cpu_temp)) + "°C。", "source": "THERMAL", "key": "thermal:cpu"})
 
     gpu = system.get("gpu") or {}
     gpu_temp = as_float(gpu.get("temperature"))
     if gpu_temp is not None:
         if gpu_temp >= 88:
-            alerts.append({"severity": "critical", "title": "GPU 温度过高", "detail": "当前 " + str(round(gpu_temp)) + "°C，请检查散热。", "source": "THERMAL"})
+            alerts.append({"severity": "critical", "title": "GPU 温度过高", "detail": "当前 " + str(round(gpu_temp)) + "°C，请检查散热。", "source": "THERMAL", "key": "thermal:gpu"})
         elif gpu_temp >= 80:
-            alerts.append({"severity": "warning", "title": "GPU 温度偏高", "detail": "当前 " + str(round(gpu_temp)) + "°C。", "source": "THERMAL"})
+            alerts.append({"severity": "warning", "title": "GPU 温度偏高", "detail": "当前 " + str(round(gpu_temp)) + "°C。", "source": "THERMAL", "key": "thermal:gpu"})
 
     for disk in storage.get("disks", []):
         temp = as_float(disk.get("temperature"))
@@ -2058,11 +2075,11 @@ def derive_alerts(snapshot: dict) -> list[dict]:
         disk_type = str(disk.get("type") or "")
         if disk_type == "HDD":
             if temp >= 53:
-                alerts.append({"severity": "critical", "title": "硬盘 " + str(disk.get("id")) + " 温度过高", "detail": "当前 " + str(round(temp)) + "°C，请检查风道和硬盘散热。", "source": "THERMAL"})
+                alerts.append({"severity": "critical", "title": "硬盘 " + str(disk.get("id")) + " 温度过高", "detail": "当前 " + str(round(temp)) + "°C，请检查风道和硬盘散热。", "source": "THERMAL", "key": "thermal:disk:" + str(disk.get("id"))})
             elif temp >= 46:
-                alerts.append({"severity": "warning", "title": "硬盘 " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL"})
+                alerts.append({"severity": "warning", "title": "硬盘 " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL", "key": "thermal:disk:" + str(disk.get("id"))})
         elif disk_type == "NVMe" and temp >= 70:
-            alerts.append({"severity": "critical" if temp >= 80 else "warning", "title": "NVMe " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL"})
+            alerts.append({"severity": "critical" if temp >= 80 else "warning", "title": "NVMe " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL", "key": "thermal:disk:" + str(disk.get("id"))})
 
     for array in storage.get("mdArrays", []):
         health = str(array.get("health") or "").upper()
@@ -2072,6 +2089,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "title": "磁盘阵列 " + str(array.get("name")) + " " + ("故障" if health == "FAILED" else "降级"),
                 "detail": "RAID 状态 " + str(array.get("active")) + "/" + str(array.get("total")) + "，请检查 mdadm。",
                 "source": "STORAGE",
+                "key": "storage:md:" + str(array.get("name")),
             })
 
     for sensor in snapshot.get("thermal", {}).get("sensors", []):
@@ -2081,9 +2099,9 @@ def derive_alerts(snapshot: dict) -> list[dict]:
         if value is None:
             continue
         if value >= 85:
-            alerts.append({"severity": "critical", "title": str(sensor.get("label")) + " 温度过高", "detail": "当前 " + str(round(value)) + "°C，请检查内存散热。", "source": "THERMAL"})
+            alerts.append({"severity": "critical", "title": str(sensor.get("label")) + " 温度过高", "detail": "当前 " + str(round(value)) + "°C，请检查内存散热。", "source": "THERMAL", "key": "thermal:dimm:" + str(sensor.get("label"))})
         elif value >= 80:
-            alerts.append({"severity": "warning", "title": str(sensor.get("label")) + " 温度偏高", "detail": "当前 " + str(round(value)) + "°C。", "source": "THERMAL"})
+            alerts.append({"severity": "warning", "title": str(sensor.get("label")) + " 温度偏高", "detail": "当前 " + str(round(value)) + "°C。", "source": "THERMAL", "key": "thermal:dimm:" + str(sensor.get("label"))})
 
     for voltage in snapshot.get("thermal", {}).get("voltages", []):
         label = str(voltage.get("label") or "")
@@ -2093,34 +2111,560 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             continue
         deviation = abs(value - nominal) / nominal
         if deviation >= 0.10:
-            alerts.append({"severity": "critical", "title": "主板 " + label + " 电压异常", "detail": "当前 " + str(value) + " V，标称 " + str(nominal) + " V。", "source": "VOLTAGE"})
+            alerts.append({"severity": "critical", "title": "主板 " + label + " 电压异常", "detail": "当前 " + str(value) + " V，标称 " + str(nominal) + " V。", "source": "VOLTAGE", "key": "voltage:" + label})
         elif deviation >= 0.05:
-            alerts.append({"severity": "warning", "title": "主板 " + label + " 电压偏离", "detail": "当前 " + str(value) + " V，标称 " + str(nominal) + " V。", "source": "VOLTAGE"})
+            alerts.append({"severity": "warning", "title": "主板 " + label + " 电压偏离", "detail": "当前 " + str(value) + " V，标称 " + str(nominal) + " V。", "source": "VOLTAGE", "key": "voltage:" + label})
 
     optical = (system.get("network") or {}).get("optical") or {}
     optical_temp = as_float(optical.get("temperature"))
     if optical_temp is not None:
         if optical_temp >= 75:
-            alerts.append({"severity": "critical", "title": "光模块温度过高", "detail": "当前 " + str(round(optical_temp)) + "°C。", "source": "OPTICAL"})
+            alerts.append({"severity": "critical", "title": "光模块温度过高", "detail": "当前 " + str(round(optical_temp)) + "°C。", "source": "OPTICAL", "key": "optical:temperature"})
         elif optical_temp >= 65:
-            alerts.append({"severity": "warning", "title": "光模块温度偏高", "detail": "当前 " + str(round(optical_temp)) + "°C。", "source": "OPTICAL"})
+            alerts.append({"severity": "warning", "title": "光模块温度偏高", "detail": "当前 " + str(round(optical_temp)) + "°C。", "source": "OPTICAL", "key": "optical:temperature"})
     rx_power = as_float(optical.get("rxPowerDbm"))
     if rx_power is not None and rx_power < -18:
-        alerts.append({"severity": "critical", "title": "光模块接收光功率过低", "detail": "RX " + str(rx_power) + " dBm，请检查光纤和模块。", "source": "OPTICAL"})
+        alerts.append({"severity": "critical", "title": "光模块接收光功率过低", "detail": "RX " + str(rx_power) + " dBm，请检查光纤和模块。", "source": "OPTICAL", "key": "optical:rx"})
     elif rx_power is not None and rx_power < -14:
-        alerts.append({"severity": "warning", "title": "光模块接收光功率偏低", "detail": "RX " + str(rx_power) + " dBm。", "source": "OPTICAL"})
+        alerts.append({"severity": "warning", "title": "光模块接收光功率偏低", "detail": "RX " + str(rx_power) + " dBm。", "source": "OPTICAL", "key": "optical:rx"})
 
     memory_percent = as_float(system.get("memory", {}).get("percent"), 0) or 0
     if memory_percent >= 95:
-        alerts.append({"severity": "critical", "title": "内存占用超过 95%", "detail": "当前 " + str(round(memory_percent, 1)) + "%，可能出现 OOM。", "source": "MEMORY"})
+        alerts.append({"severity": "critical", "title": "内存占用超过 95%", "detail": "当前 " + str(round(memory_percent, 1)) + "%，可能出现 OOM。", "source": "MEMORY", "key": "system:memory"})
     elif memory_percent >= 90:
-        alerts.append({"severity": "warning", "title": "内存占用超过 90%", "detail": "当前 " + str(round(memory_percent, 1)) + "%。", "source": "MEMORY"})
+        alerts.append({"severity": "warning", "title": "内存占用超过 90%", "detail": "当前 " + str(round(memory_percent, 1)) + "%。", "source": "MEMORY", "key": "system:memory"})
 
     ups = snapshot.get("power", {}).get("ups")
     if ups and ups.get("status") != "online":
-        alerts.append({"severity": "warning", "title": "UPS 已切换到电池供电", "detail": "剩余续航 " + str(ups.get("runtimeMinutes") or "—") + " 分钟。", "source": "UPS"})
+        alerts.append({"severity": "warning", "title": "UPS 已切换到电池供电", "detail": "剩余续航 " + str(ups.get("runtimeMinutes") or "—") + " 分钟。", "source": "UPS", "key": "ups:battery"})
 
     return alerts
+
+
+def _notifiable_alerts(snapshot: dict) -> dict[str, dict]:
+    """Return warning/critical alerts keyed by a stable alert identity."""
+    active: dict[str, dict] = {}
+    for alert in snapshot.get("alerts") or []:
+        if not isinstance(alert, dict):
+            continue
+        severity = str(alert.get("severity") or "").lower()
+        if severity not in NOTIFY_SEVERITIES:
+            continue
+        title = str(alert.get("title") or "异常").strip()
+        source = str(alert.get("source") or "").strip()
+        key = str(alert.get("key") or (source + ":" + title))
+        active[key] = {
+            "key": key,
+            "severity": severity,
+            "title": title,
+            "detail": str(alert.get("detail") or "").strip(),
+            "source": source,
+        }
+    return active
+
+
+def _plain_text(value) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _shorten(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)] + "…"
+
+
+def _number_text(value, digits: int = 1) -> str | None:
+    number = as_float(value)
+    if number is None:
+        return None
+    text = ("%." + str(digits) + "f") % number
+    return text.rstrip("0").rstrip(".") or "0"
+
+
+def _format_bytes(value) -> str:
+    number = as_float(value)
+    if number is None:
+        return "—"
+    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+    index = 0
+    while abs(number) >= 1024 and index < len(units) - 1:
+        number /= 1024
+        index += 1
+    if index == 0:
+        return str(int(number)) + " " + units[index]
+    return _number_text(number) + " " + units[index]
+
+
+def _format_time(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _byte_length(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _split_long_line(line: str, limit: int) -> list[str]:
+    if _byte_length(line) <= limit:
+        return [line]
+    parts = []
+    current = []
+    used = 0
+    for char in line:
+        size = _byte_length(char)
+        if used + size > limit and current:
+            parts.append("".join(current))
+            current = []
+            used = 0
+        current.append(char)
+        used += size
+    if current:
+        parts.append("".join(current))
+    return parts or [""]
+
+
+def _split_message(content: str, limit: int = NOTIFY_TEXT_LIMIT) -> list[str]:
+    """Split a text message on line boundaries without splitting UTF-8 bytes."""
+    chunks = []
+    current = ""
+    for line in content.splitlines():
+        for piece in _split_long_line(line, limit):
+            candidate = piece if not current else current + "\n" + piece
+            if _byte_length(candidate) <= limit:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+                current = piece
+    if current:
+        chunks.append(current)
+    return chunks or [""]
+
+
+def _format_alert_message(
+    hostname: str,
+    active: dict[str, dict],
+    recovered: list[dict],
+    mode: str,
+    timestamp: float,
+    repeat_seconds: int = NOTIFY_REPEAT_SECONDS,
+) -> str:
+    headings = {
+        "alert": "【HOMEPORT 异常告警】",
+        "update": "【HOMEPORT 告警更新】",
+        "reminder": "【HOMEPORT 异常提醒】",
+        "recovery": "【HOMEPORT 恢复通知】",
+    }
+    lines = [headings.get(mode, "【HOMEPORT 异常告警】") + hostname,
+             "时间：" + _format_time(timestamp)]
+
+    def ordered(items):
+        return sorted(items, key=lambda item: (
+            0 if item.get("severity") == "critical" else 1,
+            str(item.get("key") or ""),
+        ))
+
+    if active:
+        lines.append("当前异常 %d 项：" % len(active))
+        for item in ordered(active.values()):
+            label = "严重" if item.get("severity") == "critical" else "警告"
+            lines.append("[%s] %s" % (label, _plain_text(item.get("title"))))
+            detail = _plain_text(item.get("detail"))
+            if detail:
+                lines.append(detail)
+    if recovered:
+        lines.append("以下异常已恢复：" if not active else "已恢复：")
+        for item in ordered(recovered):
+            label = "严重" if item.get("severity") == "critical" else "警告"
+            lines.append("- [%s] %s" % (label, _plain_text(item.get("title"))))
+    if mode == "reminder":
+        hours = repeat_seconds / 3600
+        lines.append("异常状态持续，每 %s 小时提醒一次。" % ("%g" % hours))
+    return "\n".join(lines)
+
+
+def _format_daily_status(snapshot: dict, timestamp: float) -> str:
+    meta = snapshot.get("meta") or {}
+    system = snapshot.get("system") or {}
+    storage = snapshot.get("storage") or {}
+    hostname = str(meta.get("hostname") or socket.gethostname())
+    lines = ["【HOMEPORT 每日状态】" + hostname, "时间：" + _format_time(timestamp)]
+
+    alerts = _notifiable_alerts(snapshot)
+    if alerts:
+        titles = [_plain_text(item.get("title")) for item in alerts.values()]
+        preview = "、".join(titles[:3]) + (" 等" if len(titles) > 3 else "")
+        lines.append("告警：%d 项（%s）" % (len(alerts), preview))
+    else:
+        lines.append("告警：无")
+
+    uptime = as_int(meta.get("uptimeSeconds"))
+    if uptime is not None:
+        days, remainder = divmod(max(0, uptime), 86400)
+        hours = remainder // 3600
+        if days:
+            lines.append("运行：%d 天 %d 小时" % (days, hours))
+        elif hours:
+            lines.append("运行：%d 小时" % hours)
+
+    cpu = system.get("cpu") or {}
+    cpu_parts = []
+    usage = _number_text(cpu.get("usage"))
+    if usage is not None:
+        cpu_parts.append("占用 " + usage + "%")
+    temperature = _number_text(cpu.get("temperature"))
+    if temperature is not None:
+        cpu_parts.append("温度 " + temperature + "°C")
+    if cpu_parts:
+        lines.append("CPU：" + "，".join(cpu_parts))
+
+    memory = system.get("memory") or {}
+    memory_text = _number_text(memory.get("percent"))
+    if memory_text is not None:
+        memory_line = "内存：" + memory_text + "%"
+        used = as_int(memory.get("usedBytes"))
+        total = as_int(memory.get("totalBytes"))
+        if used is not None and total:
+            memory_line += "（%s / %s）" % (_format_bytes(used), _format_bytes(total))
+        lines.append(memory_line)
+
+    gpu = system.get("gpu") or {}
+    if gpu:
+        gpu_line = "GPU：" + _plain_text(gpu.get("name") or "GPU")
+        gpu_temp = _number_text(gpu.get("temperature"))
+        if gpu_temp is not None:
+            gpu_line += " " + gpu_temp + "°C"
+        lines.append(gpu_line)
+
+    pools = storage.get("pools") or []
+    if pools:
+        pool_parts = []
+        for pool in pools[:4]:
+            name = _shorten(_plain_text(pool.get("name") or "存储池"), 28)
+            health = str(pool.get("health") or "?").upper()
+            capacity = _number_text(pool.get("capacity"))
+            pool_parts.append(name + " " + health + ((" " + capacity + "%") if capacity else ""))
+        if len(pools) > 4:
+            pool_parts.append("…")
+        lines.append("存储池：" + "；".join(pool_parts))
+    else:
+        lines.append("存储池：未检测到")
+
+    disks = storage.get("disks") or []
+    if disks:
+        summary = storage.get("smartSummary") or {}
+        smart_parts = []
+        for key, label in (("checked", "已检测"), ("passed", "正常"), ("warnings", "警告"),
+                           ("failed", "失败"), ("unavailable", "不可用")):
+            value = as_int(summary.get(key))
+            if value is not None:
+                smart_parts.append(label + " " + str(value))
+        if smart_parts:
+            lines.append("磁盘 SMART：" + "，".join(smart_parts))
+        temps = []
+        for disk in disks[:8]:
+            temp = _number_text(disk.get("temperature"))
+            if temp is not None:
+                temps.append(str(disk.get("id")) + " " + temp + "°C")
+        if temps:
+            lines.append("盘温：" + "，".join(temps) + (" 等" if len(disks) > 8 else ""))
+
+    arrays = storage.get("mdArrays") or []
+    if arrays:
+        array_parts = []
+        for array in arrays[:4]:
+            health = str(array.get("health") or "").upper()
+            label = {"ONLINE": "正常", "DEGRADED": "降级", "FAILED": "故障"}.get(health, health or "未知")
+            detail = " ".join(str(part) for part in (
+                array.get("name"), str(array.get("level") or "").upper()
+            ) if part)
+            active = as_int(array.get("active"))
+            total = as_int(array.get("total"))
+            if active is not None and total is not None:
+                detail += " %d/%d" % (active, total)
+            array_parts.append(detail + " " + label)
+        if len(arrays) > 4:
+            array_parts.append("…")
+        lines.append("磁盘阵列：" + "；".join(array_parts))
+
+    services = snapshot.get("services") or []
+    if services:
+        running = [item for item in services if item.get("state") == "running"]
+        service_line = "服务：%d/%d 运行" % (len(running), len(services))
+        stopped = [str(item.get("name") or "?") for item in services
+                   if item.get("state") != "running"]
+        if stopped:
+            service_line += "（已停止：" + "、".join(stopped[:4])
+            service_line += "…" if len(stopped) > 4 else ""
+            service_line += "）"
+        lines.append(service_line)
+
+    docker = storage.get("docker") or {}
+    if docker.get("available"):
+        containers = docker.get("containers") or []
+        running = sum(1 for item in containers if item.get("state") == "running")
+        lines.append("Docker：%d/%d 运行" % (running, len(containers)))
+
+    ups = (snapshot.get("power") or {}).get("ups")
+    if ups:
+        ups_parts = ["在线" if ups.get("status") == "online" else "电池供电"]
+        battery = _number_text(ups.get("batteryPercent"))
+        if battery is not None:
+            ups_parts.append("电量 " + battery + "%")
+        load = _number_text(ups.get("loadPercent"))
+        if load is not None:
+            ups_parts.append("负载 " + load + "%")
+        runtime = _number_text(ups.get("runtimeMinutes"))
+        if runtime is not None:
+            ups_parts.append("续航 " + runtime + " 分钟")
+        lines.append("UPS：" + "，".join(ups_parts))
+    else:
+        lines.append("UPS：未检测到")
+
+    return "\n".join(lines)
+
+
+def _default_state_path() -> Path:
+    base = os.environ.get("HOMEPORT_STATE_DIR") or os.environ.get("STATE_DIRECTORY") or "/var/lib/nas-monitor"
+    first = str(base).split(":")[0].strip() or "/var/lib/nas-monitor"
+    return Path(first) / "notify-state.json"
+
+
+def _read_wecom_config(path: str = "/etc/nas-monitor/wecom.env") -> str:
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() == "HOMEPORT_WECOM_WEBHOOK":
+            return value.strip().strip('"').strip("'")
+    return ""
+
+
+def _post_wecom_text(webhook_url: str, content: str) -> bool:
+    payload = json.dumps(
+        {"msgtype": "text", "text": {"content": content}},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        webhook_url,
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            raw = response.read(4096)
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        print("[notify] WeCom HTTP error:", exc.code, flush=True)
+        return False
+    except Exception as exc:
+        print("[notify] WeCom request failed:", type(exc).__name__, flush=True)
+        return False
+    if not isinstance(data, dict) or data.get("errcode", -1) != 0:
+        errcode = data.get("errcode") if isinstance(data, dict) else None
+        print("[notify] WeCom rejected message, errcode:", errcode, flush=True)
+        return False
+    return True
+
+
+class Notifier:
+    """Send warning/critical alert changes and a daily summary to WeCom."""
+
+    def __init__(
+        self,
+        webhook_url: str,
+        state_path: Path | str | None = None,
+        repeat_seconds: int = NOTIFY_REPEAT_SECONDS,
+        daily_hour: int = NOTIFY_DAILY_HOUR,
+        retry_seconds: int = NOTIFY_RETRY_SECONDS,
+        clock=time.time,
+    ) -> None:
+        self._webhook = str(webhook_url or "").strip()
+        parsed = urlparse(self._webhook)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("invalid WeCom webhook URL")
+        self._state_path = Path(state_path) if state_path else _default_state_path()
+        self._repeat_seconds = max(1, int(repeat_seconds))
+        self._daily_hour = max(0, min(23, int(daily_hour)))
+        self._retry_seconds = max(1, int(retry_seconds))
+        self._clock = clock or time.time
+        self._state = self._load_state()
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending_snapshot: dict | None = None
+        self._retry_after = 0.0
+        self._save_failed = False
+        self._thread = threading.Thread(target=self._run, name="homeport-notify", daemon=True)
+
+    def start(self) -> None:
+        print("[notify] WeCom enabled (repeat 6h, daily 08:00)", flush=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def update(self, snapshot: dict) -> None:
+        with self._lock:
+            self._pending_snapshot = snapshot
+        self._event.set()
+
+    def _load_state(self) -> dict:
+        state = {"alerts": {}, "lastAlertSent": None, "lastDaily": None}
+        try:
+            raw = self._state_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except FileNotFoundError:
+            return state
+        except (OSError, ValueError) as exc:
+            print("[notify] state load failed:", type(exc).__name__, flush=True)
+            return state
+        if not isinstance(data, dict):
+            return state
+        alerts = data.get("alerts")
+        if isinstance(alerts, dict):
+            for key, item in alerts.items():
+                if not isinstance(item, dict):
+                    continue
+                severity = str(item.get("severity") or "").lower()
+                title = str(item.get("title") or "").strip()
+                if severity not in NOTIFY_SEVERITIES or not title:
+                    continue
+                state["alerts"][str(key)] = {
+                    "key": str(key),
+                    "severity": severity,
+                    "title": title,
+                    "detail": str(item.get("detail") or "").strip(),
+                    "source": str(item.get("source") or "").strip(),
+                    "since": as_float(item.get("since"), 0) or 0,
+                }
+        last_alert = as_float(data.get("lastAlertSent"))
+        if last_alert is not None:
+            state["lastAlertSent"] = last_alert
+        if isinstance(data.get("lastDaily"), str):
+            state["lastDaily"] = data["lastDaily"]
+        return state
+
+    def _save_state(self) -> None:
+        data = json.dumps(self._state, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        temp_name = None
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(prefix=".notify-", dir=str(self._state_path.parent))
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.chmod(temp_name, 0o600)
+            os.replace(temp_name, self._state_path)
+            temp_name = None
+            self._save_failed = False
+        except OSError as exc:
+            if not self._save_failed:
+                print("[notify] state save failed:", type(exc).__name__, flush=True)
+                self._save_failed = True
+        finally:
+            if temp_name:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            self._event.wait()
+            self._event.clear()
+            if self._stop_event.is_set():
+                break
+            with self._lock:
+                snapshot = self._pending_snapshot
+                self._pending_snapshot = None
+            if snapshot is None:
+                continue
+            try:
+                self._process(snapshot)
+            except Exception as exc:
+                print("[notify] error:", type(exc).__name__, flush=True)
+
+    def _process(self, snapshot: dict) -> None:
+        if not snapshot.get("meta", {}).get("smartReady"):
+            return
+        now = float(self._clock())
+        if now < self._retry_after:
+            return
+        meta = snapshot.get("meta") or {}
+        hostname = str(meta.get("hostname") or socket.gethostname())
+        current = _notifiable_alerts(snapshot)
+        previous = {
+            key: item for key, item in (self._state.get("alerts") or {}).items()
+            if isinstance(item, dict)
+        }
+        current_with_since = {}
+        for key, item in current.items():
+            entry = dict(item)
+            since = as_float((previous.get(key) or {}).get("since"))
+            entry["since"] = since if since and since > 0 else now
+            current_with_since[key] = entry
+
+        def signature(mapping):
+            return {
+                key: (item.get("severity"), item.get("title"))
+                for key, item in mapping.items()
+            }
+
+        changed = signature(previous) != signature(current_with_since)
+        last_sent = as_float(self._state.get("lastAlertSent"))
+        mode = None
+        if current_with_since:
+            if changed or last_sent is None:
+                mode = "update" if previous and changed else "alert"
+            elif now - last_sent >= self._repeat_seconds:
+                mode = "reminder"
+        elif previous:
+            mode = "recovery"
+
+        if mode is not None:
+            recovered = [
+                item for key, item in previous.items()
+                if key not in current_with_since
+            ]
+            content = _format_alert_message(
+                hostname, current_with_since, recovered, mode, now, self._repeat_seconds
+            )
+            if not self._send_notification(content):
+                self._retry_after = now + self._retry_seconds
+                return
+            self._state["alerts"] = current_with_since
+            self._state["lastAlertSent"] = now
+            self._save_state()
+        else:
+            # Keep the latest alert text for the next reminder or recovery.
+            self._state["alerts"] = current_with_since
+
+        local = time.localtime(now)
+        today = time.strftime("%Y-%m-%d", local)
+        if local.tm_hour >= self._daily_hour and self._state.get("lastDaily") != today:
+            content = _format_daily_status(snapshot, now)
+            if self._send_notification(content):
+                self._state["lastDaily"] = today
+                self._save_state()
+            else:
+                self._retry_after = now + self._retry_seconds
+
+    def _send_notification(self, content: str) -> bool:
+        for chunk in _split_message(content):
+            if not self._post_text(chunk):
+                return False
+        return True
+
+    def _post_text(self, content: str) -> bool:
+        return _post_wecom_text(self._webhook, content)
 
 
 def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int, slow_ms: int | None = None) -> dict:
@@ -2283,12 +2827,23 @@ class Collector:
         self._fast: dict | None = None
         self._fast_ms = 0
         self.slow_budget = max(6.0, min(25.0, self.smart_interval * 0.6))
+        self._notifier: Notifier | None = None
+        webhook_url = os.environ.get("HOMEPORT_WECOM_WEBHOOK", "").strip()
+        if webhook_url:
+            try:
+                self._notifier = Notifier(webhook_url)
+            except Exception as exc:
+                print("[notify] disabled:", type(exc).__name__, flush=True)
 
     def start(self) -> None:
+        if self._notifier is not None:
+            self._notifier.start()
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        if self._notifier is not None:
+            self._notifier.stop()
         thread = self._slow_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
@@ -2316,6 +2871,8 @@ class Collector:
             with self._lock:
                 self._snapshot = snapshot
             self._fast_ready.set()
+            if self._notifier is not None:
+                self._notifier.update(snapshot)
 
     @staticmethod
     def _merge_slow(slow: dict, fast: dict) -> dict:
@@ -2592,7 +3149,22 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8090, help="listen port (default: 8090)")
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="fast sampling interval in seconds")
     parser.add_argument("--smart-interval", type=int, default=DEFAULT_SMART_INTERVAL, help="SMART/ZFS detail refresh interval in seconds")
+    parser.add_argument("--test-notify", action="store_true", help="send a WeCom test message and exit")
     args = parser.parse_args()
+
+    if args.test_notify:
+        webhook = os.environ.get("HOMEPORT_WECOM_WEBHOOK", "").strip() or _read_wecom_config()
+        if not webhook:
+            print("未找到企业微信 Webhook 配置。")
+            raise SystemExit(1)
+        content = "\n".join([
+            "【HOMEPORT 推送测试】" + socket.gethostname(),
+            "时间：" + _format_time(time.time()),
+            "企业微信机器人推送配置成功。",
+        ])
+        ok = all(_post_wecom_text(webhook, chunk) for chunk in _split_message(content))
+        print("企业微信推送测试成功。" if ok else "企业微信推送测试失败。")
+        raise SystemExit(0 if ok else 1)
 
     collector = Collector(interval=args.interval, smart_interval=args.smart_interval)
     collector.start()

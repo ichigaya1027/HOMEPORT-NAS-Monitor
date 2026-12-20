@@ -284,6 +284,9 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 ```
 
+首次安装且尚未配置 `/etc/nas-monitor/wecom.env` 时，脚本会在终端询问一次企业微信
+Webhook（不显示输入内容，可留空跳过）；非交互部署见下文“企业微信机器人推送”。
+
 方式二：使用离线发布包
 
 ```bash
@@ -361,6 +364,7 @@ sudo python3 server/nas_monitor.py \
 | `--port` | `8090` | 监听端口 |
 | `--interval` | `5` | 快速指标（CPU / 内存 / 温度 / 网络）刷新秒数 |
 | `--smart-interval` | `30` | SMART / ZFS 数据集 / 服务等慢指标刷新秒数 |
+| `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom.env`） |
 
 自定义服务列表（`名称:unit` 或 `名称=unit`，逗号分隔）：
 
@@ -370,6 +374,38 @@ sudo NAS_MONITOR_SERVICES="SMB:smbd,NFS:nfs-server,Docker:docker,Plex:plexmedias
 ```
 
 写到 systemd 中时，用 `sudo systemctl edit nas-monitor.service` 增加 `[Service]` 段和 `Environment=NAS_MONITOR_SERVICES=...`；unit 文件本身不预置这一行。
+
+## 企业微信机器人推送
+
+在企微群中通过“群机器人 → 添加机器人”取得 Webhook 地址后，监控服务可以按以下规则推送：
+
+- 出现警告或严重告警时立即推送，包含网页上显示的具体项目与数值
+- 异常持续时每 6 小时提醒一次，直到恢复；恢复时发送恢复通知
+- 每天 08:00 推送一条系统状态
+- 级别为“提示”的信息项不推送
+
+地址属于凭据，安装脚本不会把它放进命令行参数或日志：
+
+```bash
+# 交互安装：首次没有配置时会不显示内容地提示输入一次，留空跳过
+sudo env INSTALL_DEPS=1 ./install.sh
+
+# 非交互更换/首次配置：只传地址文件路径
+sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
+```
+
+地址文件只放一行 Webhook URL，建议 `chmod 600`。安装脚本会把它写入
+`/etc/nas-monitor/wecom.env`（`600 root:root`），由 systemd 的
+`EnvironmentFile=` 读取；已有配置在升级时保留，不写入项目目录或 API。
+写入新地址后安装脚本会发送一条测试消息；手动修改 `wecom.env` 后需要
+`sudo systemctl restart nas-monitor`。也可单独测试：
+
+```bash
+sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
+```
+
+推送计时和去重状态保存在 `/var/lib/nas-monitor/notify-state.json`，服务重启后
+仍会延续 6 小时节奏和恢复判断。Webhook 地址泄露时，删除企微群机器人并重新创建。
 
 ## 数据来源
 

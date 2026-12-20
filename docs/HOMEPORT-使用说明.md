@@ -4,7 +4,7 @@
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
 | 适用版本 | v1.2.10 |
-| 更新日期 | 2026-12-14 |
+| 更新日期 | 2026-12-20 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
 | 访问方式 | 内网 Web、Tailscale 内网访问 |
@@ -219,6 +219,9 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 ```
 
+首次安装且尚未配置 `/etc/nas-monitor/wecom.env` 时，脚本会询问一次企业微信
+Webhook（不显示输入内容，可留空跳过）。
+
 方式二：使用离线发布包
 
 ```bash
@@ -238,6 +241,7 @@ cd nas-monitor
 - 默认不授予 `CAP_SYS_ADMIN`、不开放 `/dev/mem`、磁盘设备只给读权限
 - 设置 `INSTALL_DOCKER_PROXY=0` 可完全跳过 Docker 代理
 - 有 NVMe 且需要 NVMe SMART 时，使用 `INSTALL_NVME_SMART=1` 生成能力 drop-in
+- 可选配置企业微信机器人 Webhook：首次安装时交互输入，或通过 `NAS_MONITOR_WECOM_WEBHOOK_FILE` 提供地址文件
 - 校验 `NAS_MONITOR_DIR`：拒绝相对路径、`..`、`&`、`|`、`%`、反斜杠、空白和源码目录内部的路径，并用 `realpath -m` 规范化
 - 部署后显式检查 Docker socket ACL；未生效会打印警告，不再静默继续
 
@@ -438,7 +442,37 @@ sudo python3 server/nas_monitor.py \
 | `--interval` | `5` | CPU/内存/温度/网络刷新秒数 |
 | `--smart-interval` | `30` | SMART/ZFS 详情/服务刷新秒数 |
 
-## 9.3 配置与排查
+## 9.3 企业微信机器人推送
+
+企业微信群机器人可以接收监控告警和每日状态。Webhook 地址的 `key` 属于凭据，
+不要写进仓库、脚本参数或聊天记录。
+
+- 出现警告/严重告警时立即推送，内容沿用网页告警的具体项目与数值（包括硬盘 SMART 异常项）
+- 异常持续时每 6 小时提醒一次，恢复时推送一条恢复通知
+- 每天 08:00 推送一条系统状态；如果 8 点服务未运行，启动后会补发当天一条
+- 级别为“提示”的信息项不推送
+
+首次配置可在运行 `sudo ./install.sh` 时按提示输入（不显示输入内容，留空跳过）。
+非交互或更换地址时，准备一个只含一行 Webhook URL 的 `600` 权限文件：
+
+```bash
+sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
+```
+
+地址最终保存在 `/etc/nas-monitor/wecom.env`（权限 `600 root:root`），由
+systemd 的可选 `EnvironmentFile=` 读取；升级会保留已有配置，不会进入项目目录、
+前端或 API。写入新地址后安装脚本会发送一条测试消息；手动修改文件后需要
+`sudo systemctl restart nas-monitor`。测试消息也可单独发送：
+
+```bash
+sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
+```
+
+推送计时和去重状态保存在 `/var/lib/nas-monitor/notify-state.json`（由 unit 的
+`StateDirectory=nas-monitor` 提供），重启后仍延续 6 小时提醒和恢复判断。
+如果 Webhook 地址泄露，删除企微群机器人并重新创建。
+
+## 9.4 配置与排查
 
 - 服务单元：`/etc/systemd/system/nas-monitor.service`
 - Docker ACL 单元：`/etc/systemd/system/homeport-docker-acl.service`
