@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
-| 适用版本 | v1.2.10 |
+| 适用版本 | v1.2.11 |
 | 更新日期 | 2026-12-20 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
@@ -225,7 +225,7 @@ Webhook（不显示输入内容，可留空跳过）。
 方式二：使用离线发布包
 
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.10.zip
+unzip HOMEPORT-NAS-Monitor-v1.2.11.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 ```
@@ -276,7 +276,7 @@ cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 
-不要只覆盖文件：v1.2.10 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
+不要只覆盖文件：v1.2.11 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
 
 ---
 
@@ -576,8 +576,10 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 
 ## 11.1 API
 
-- `GET /api/status`：完整状态 JSON
-- `GET /api/health`：采集器健康状态
+- `GET /api/status`：完整状态 JSON；`meta.freshness` 包含快/慢采集时间、阈值与过期状态
+- `GET /api/health`：采集器健康状态；快数据过期或预热返回 503，慢数据过期返回 200 + `degraded`
+
+`meta.freshness.level` 取值为 `ok` / `warming` / `degraded` / `stale`。`degraded` 表示 CPU/内存仍实时，但 SMART/ZFS 数据已过期。
 
 API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。
 
@@ -635,9 +637,10 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 | v1.2.8 | 2026-12-11 | Docker 代理响应上限提升到 8 MB，区分截断 / 无效 JSON / HTTP 错误并在 `finally` 关闭连接；`read_int` 改为整型优先；前端初始化 `resizeTimer` |
 | v1.2.9 | 2026-12-11 | 原地安装要求目录由 root 管理且不可被组/其他用户写入；权限加固只作用于 HOMEPORT 管理文件；服务账户辅助组白名单；Docker 代理拒绝非回环监听 |
 | v1.2.10 | 2026-12-14 | 修复 CPU / 内存趋势图网格线比例错误；抑制 keep-alive 空闲超时的误报日志 |
+| v1.2.11 | 2026-12-20 | 新增企业微信机器人告警推送（systemd 凭据、每日 08:00 状态、异常持续提醒与恢复通知）；完成静态审计 AUD-01–AUD-07 修复（恢复确认、自检解析、数据过期与健康检查、ZFS 数据错误、待机识别、硬盘详情刷新、Docker 代理超时与并发限制）；修正 SMART 提示块错位、md 阵列命名和 AMD 缺省名称 |
 
 > v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。
 
 ---
 
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.10</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.11</div>

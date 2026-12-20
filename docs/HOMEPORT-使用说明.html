@@ -222,7 +222,7 @@ body {
     <h2>使用与部署说明</h2>
     <p class="cover-lead">温度 · ZFS · SMART · 供电 · 阵列 · 网络 · Docker</p>
     <div class="cover-meta">
-      <div><span>版本</span><strong>v1.2.10</strong></div>
+      <div><span>版本</span><strong>v1.2.11</strong></div>
       <div><span>日期</span><strong>2026-12-14</strong></div>
       <div><span>适用</span><strong>Debian 12 / 13</strong></div>
     </div>
@@ -273,7 +273,8 @@ body {
 <li><a href="#9">9. 运维</a><ul>
 <li><a href="#91">9.1 常用命令</a></li>
 <li><a href="#92">9.2 运行参数</a></li>
-<li><a href="#93">9.3 配置与排查</a></li>
+<li><a href="#93-wecom">9.3 企业微信机器人推送</a></li>
+<li><a href="#94">9.4 配置与排查</a></li>
 </ul>
 </li>
 <li><a href="#10">10. 故障排查</a><ul>
@@ -312,7 +313,7 @@ body {
 </tr>
 <tr>
 <td>适用版本</td>
-<td>v1.2.10</td>
+<td>v1.2.11</td>
 </tr>
 <tr>
 <td>更新日期</td>
@@ -669,7 +670,7 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 </code></pre>
 <p>方式二：使用离线发布包</p>
-<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.10.zip
+<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.11.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 </code></pre>
@@ -706,7 +707,7 @@ curl --noproxy "*" -s http://127.0.0.1:8090/api/health
 <pre><code class="language-bash">cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 </code></pre>
-<p>不要只覆盖文件：v1.2.10 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
+<p>不要只覆盖文件：v1.2.11 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
 <hr />
 <h1 id="7">7. 账户与权限</h1>
 <h2 id="71">7.1 专用账户</h2>
@@ -895,7 +896,22 @@ getfacl -p /run/docker.sock
 </tr>
 </tbody>
 </table>
-<h2 id="93">9.3 配置与排查</h2>
+<h2 id="93-wecom">9.3 企业微信机器人推送</h2>
+<p>企业微信群机器人可以接收监控告警和每日状态。Webhook 地址的 <code>key</code> 属于凭据，不要写进仓库、脚本参数或聊天记录。</p>
+<ul>
+<li>出现警告/严重告警时立即推送，内容沿用网页告警的具体项目与数值（包括硬盘 SMART 异常项）</li>
+<li>异常持续时每 6 小时提醒一次，恢复时推送一条恢复通知</li>
+<li>每天 08:00 推送一条系统状态；如果 8 点服务未运行，启动后会补发当天一条</li>
+<li>级别为“提示”的信息项不推送</li>
+</ul>
+<p>首次配置可在运行 <code>sudo ./install.sh</code> 时按提示输入（不显示输入内容，留空跳过）。非交互或更换地址时，准备一个只含一行 Webhook URL 的 <code>600</code> 权限文件：</p>
+<pre><code class="language-bash">sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
+</code></pre>
+<p>地址最终保存在 <code>/etc/nas-monitor/wecom-webhook</code>（权限 <code>600 root:root</code>），文件中<strong>只放一行 Webhook URL，不写 <code>HOMEPORT_WECOM_WEBHOOK=</code> 这样的变量名</strong>。systemd 用 <code>LoadCredential=</code> 把文件内容交给服务，不会进入进程环境变量，也不会被写进 systemd 日志；升级会保留已有配置，不会进入项目目录、前端或 API。旧格式的 <code>/etc/nas-monitor/wecom.env</code> 会在重装时尝试迁移并清理。写入新地址后安装脚本会发送一条测试消息；手动修改 <code>wecom-webhook</code> 后需要 <code>sudo systemctl restart nas-monitor</code>。测试消息也可单独发送：</p>
+<pre><code class="language-bash">sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
+</code></pre>
+<p>推送计时和去重状态保存在 <code>/var/lib/nas-monitor/notify-state.json</code>（由 unit 的 <code>StateDirectory=nas-monitor</code> 提供），重启后仍延续 6 小时提醒和恢复判断。如果 Webhook 地址泄露，删除企微群机器人并重新创建。</p>
+<h2 id="94">9.4 配置与排查</h2>
 <ul>
 <li>服务单元：<code>/etc/systemd/system/nas-monitor.service</code></li>
 <li>Docker ACL 单元：<code>/etc/systemd/system/homeport-docker-acl.service</code></li>
@@ -984,6 +1000,7 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <li><code>GET /api/status</code>：完整状态 JSON</li>
 <li><code>GET /api/health</code>：采集器健康状态</li>
 </ul>
+<p><code>meta.freshness.level</code> 取值为 <code>ok</code> / <code>warming</code> / <code>degraded</code> / <code>stale</code>。快数据过期或预热时 <code>/api/health</code> 返回 503；慢数据过期时返回 200 + <code>degraded</code>，表示 CPU/内存仍实时，但 SMART/ZFS 数据已过期。</p>
 <p>API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。</p>
 <h2 id="112">11.2 安全建议</h2>
 <ul>
@@ -1096,11 +1113,16 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <td>2026-12-14</td>
 <td>修复 CPU / 内存趋势图网格线比例错误；抑制 keep-alive 空闲超时的误报日志</td>
 </tr>
+<tr>
+<td>v1.2.11</td>
+<td>2026-12-20</td>
+<td>新增企业微信机器人告警推送（systemd 凭据、每日 08:00 状态、异常持续提醒与恢复通知）；完成静态审计 AUD-01–AUD-07 修复（恢复确认、自检解析、数据过期与健康检查、ZFS 数据错误、待机识别、硬盘详情刷新、Docker 代理超时与并发限制）；修正 SMART 提示块错位、md 阵列命名和 AMD 缺省名称</td>
+</tr>
 </tbody>
 </table>
 <p>v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。</p>
 <hr />
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.10</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.11</div>
 </main>
 </body>
 </html>

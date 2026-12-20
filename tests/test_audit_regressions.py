@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for the v1.2.10 static audit findings."""
+"""Regression tests for the v1.2.11 static audit findings."""
 
 from __future__ import annotations
 
