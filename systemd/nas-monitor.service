@@ -14,7 +14,7 @@ RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=NAS_MONITOR_DOCKER_API=http://127.0.0.1:2377
-EnvironmentFile=-/etc/nas-monitor/wecom.env
+LoadCredential=wecom-webhook:/etc/nas-monitor/wecom-webhook
 StateDirectory=nas-monitor
 StateDirectoryMode=0750
 MemoryMax=256M

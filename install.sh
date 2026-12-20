@@ -14,8 +14,9 @@ MONITOR_USER="${NAS_MONITOR_USER:-homeport}"
 DOCKER_PROXY_USER="${NAS_MONITOR_DOCKER_USER:-homeport-docker}"
 DOCKER_PROXY_ENABLED="${INSTALL_DOCKER_PROXY:-1}"
 NVME_SMART_ENABLED="${INSTALL_NVME_SMART:-0}"
-WECOM_ENV_DIR="/etc/nas-monitor"
-WECOM_ENV_FILE="${WECOM_ENV_DIR}/wecom.env"
+WECOM_DIR="/etc/nas-monitor"
+WECOM_CREDENTIAL_FILE="${WECOM_DIR}/wecom-webhook"
+WECOM_LEGACY_ENV_FILE="${WECOM_DIR}/wecom.env"
 WECOM_WEBHOOK_FILE="${NAS_MONITOR_WECOM_WEBHOOK_FILE:-}"
 MANAGED_PATHS=(index.html manifest.webmanifest assets server systemd README.md docs examples install.sh)
 
@@ -71,25 +72,54 @@ validate_groups() {
   fi
 }
 
-# 企微 Webhook 地址属于凭据：不从命令行参数传，也不回显。
+# 企微 Webhook 地址属于凭据：用纯 URL 文件交给 systemd LoadCredential，
+# 不从命令行参数传、不回显，也不让 systemd 把文件内容写进日志。
 setup_wecom() {
   local url=""
   local tmp=""
+  local existing=""
+  local legacy=""
+
   if [[ -n "${WECOM_WEBHOOK_FILE}" ]]; then
     if [[ ! -r "${WECOM_WEBHOOK_FILE}" ]]; then
       die "无法读取企微 Webhook 文件：${WECOM_WEBHOOK_FILE}"
     fi
     url="$(head -n 1 -- "${WECOM_WEBHOOK_FILE}" | tr -d '[:space:]')"
-  elif [[ -f "${WECOM_ENV_FILE}" ]]; then
-    if [[ -L "${WECOM_ENV_DIR}" || -L "${WECOM_ENV_FILE}" ]]; then
-      die "企微配置路径不能是符号链接：${WECOM_ENV_DIR}"
+  fi
+
+  if [[ -z "${url}" && -e "${WECOM_CREDENTIAL_FILE}" ]]; then
+    if [[ -L "${WECOM_DIR}" || -L "${WECOM_CREDENTIAL_FILE}" ]]; then
+      die "企微凭据路径不能是符号链接：${WECOM_DIR}"
     fi
-    install -d -m 700 "${WECOM_ENV_DIR}"
-    chmod 600 "${WECOM_ENV_FILE}"
-    echo "==> 检测到现有企微推送配置，保留 ${WECOM_ENV_FILE}"
-    echo "    如需更换：sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/path/to/url.txt ./install.sh"
-    return 0
-  elif [[ -t 0 ]]; then
+    install -d -m 700 "${WECOM_DIR}"
+    chmod 600 "${WECOM_CREDENTIAL_FILE}"
+    existing="$(head -n 1 -- "${WECOM_CREDENTIAL_FILE}" | tr -d '[:space:]')"
+    if [[ -n "${existing}" ]]; then
+      echo "==> 检测到现有企微推送配置，保留 ${WECOM_CREDENTIAL_FILE}"
+      if [[ -f "${WECOM_LEGACY_ENV_FILE}" ]]; then
+        rm -f "${WECOM_LEGACY_ENV_FILE}"
+        echo "==> 已清理旧格式配置 ${WECOM_LEGACY_ENV_FILE}"
+      fi
+      return 0
+    fi
+  fi
+
+  if [[ -z "${url}" && -f "${WECOM_LEGACY_ENV_FILE}" ]]; then
+    if [[ -L "${WECOM_LEGACY_ENV_FILE}" ]]; then
+      die "旧企微配置不能是符号链接：${WECOM_LEGACY_ENV_FILE}"
+    fi
+    legacy="$(sed -n 's/^[[:space:]]*HOMEPORT_WECOM_WEBHOOK=//p' "${WECOM_LEGACY_ENV_FILE}" | tail -n 1 | tr -d '[:space:]')"
+    if [[ -n "${legacy}" && "${legacy}" =~ ^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+$ ]]; then
+      url="${legacy}"
+      echo "==> 从旧环境文件迁移企微推送配置"
+    else
+      echo "警告：旧格式企微配置无法识别，已忽略。" >&2
+    fi
+    rm -f "${WECOM_LEGACY_ENV_FILE}"
+    echo "==> 已清理旧格式配置 ${WECOM_LEGACY_ENV_FILE}"
+  fi
+
+  if [[ -z "${url}" && -t 0 ]]; then
     echo "==> 企业微信机器人推送（可选，留空跳过）"
     echo "    在企微群 → 群机器人 → 添加机器人，复制 Webhook 地址。"
     read -r -s -p "Webhook 地址: " url || true
@@ -97,24 +127,41 @@ setup_wecom() {
   fi
 
   if [[ -z "${url}" ]]; then
-    echo "==> 未配置企微推送"
+    if [[ -L "${WECOM_DIR}" || -L "${WECOM_CREDENTIAL_FILE}" ]]; then
+      die "企微凭据路径不能是符号链接：${WECOM_DIR}"
+    fi
+    install -d -m 700 "${WECOM_DIR}"
+    if [[ ! -f "${WECOM_CREDENTIAL_FILE}" ]]; then
+      install -m 600 /dev/null "${WECOM_CREDENTIAL_FILE}"
+    else
+      chmod 600 "${WECOM_CREDENTIAL_FILE}"
+    fi
+    echo "==> 未配置企微推送（保留空凭据文件 ${WECOM_CREDENTIAL_FILE}）"
+    if [[ -f "${WECOM_LEGACY_ENV_FILE}" ]]; then
+      rm -f "${WECOM_LEGACY_ENV_FILE}"
+      echo "==> 已清理旧格式配置 ${WECOM_LEGACY_ENV_FILE}"
+    fi
     return 0
   fi
   if [[ ! "${url}" =~ ^https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+$ ]]; then
     die "企微 Webhook 地址格式不正确（应为 qyapi.weixin.qq.com 的群机器人地址）"
   fi
-  if [[ -L "${WECOM_ENV_DIR}" || -L "${WECOM_ENV_FILE}" ]]; then
-    die "企微配置路径不能是符号链接：${WECOM_ENV_DIR}"
+  if [[ -L "${WECOM_DIR}" || -L "${WECOM_CREDENTIAL_FILE}" ]]; then
+    die "企微凭据路径不能是符号链接：${WECOM_DIR}"
   fi
-  install -d -m 700 "${WECOM_ENV_DIR}"
-  tmp="$(mktemp "${WECOM_ENV_DIR}/.wecom.env.XXXXXX")"
+  install -d -m 700 "${WECOM_DIR}"
+  tmp="$(mktemp "${WECOM_DIR}/.wecom-webhook.XXXXXX")"
   trap 'rm -f "${tmp:-}"' RETURN
-  printf 'HOMEPORT_WECOM_WEBHOOK=%s\n' "${url}" > "${tmp}"
+  printf '%s\n' "${url}" > "${tmp}"
   chmod 600 "${tmp}"
-  mv -f "${tmp}" "${WECOM_ENV_FILE}"
+  mv -f "${tmp}" "${WECOM_CREDENTIAL_FILE}"
   tmp=""
   trap - RETURN
-  echo "==> 已保存企微推送配置：${WECOM_ENV_FILE}（权限 600）"
+  if [[ -f "${WECOM_LEGACY_ENV_FILE}" ]]; then
+    rm -f "${WECOM_LEGACY_ENV_FILE}"
+    echo "==> 已清理旧格式配置 ${WECOM_LEGACY_ENV_FILE}"
+  fi
+  echo "==> 已保存企微推送配置：${WECOM_CREDENTIAL_FILE}（权限 600，纯 URL）"
   if [[ -f "${TARGET_DIR}/server/nas_monitor.py" ]]; then
     if /usr/bin/python3 "${TARGET_DIR}/server/nas_monitor.py" --test-notify; then
       echo "==> 企微测试消息已发送"
@@ -327,7 +374,7 @@ echo
 echo "监控账户：$(id "${MONITOR_USER}")"
 echo "Docker 代理账户：$(id "${DOCKER_PROXY_USER}")"
 echo "NVMe SMART 能力：$([[ "${NVME_SMART_ENABLED}" == "1" ]] && echo 已启用（CAP_SYS_ADMIN） || echo 未启用)"
-echo "企微推送：$([[ -f "${WECOM_ENV_FILE}" ]] && echo 已配置 || echo 未配置)"
+echo "企微推送：$([[ -s "${WECOM_CREDENTIAL_FILE}" ]] && echo 已配置 || echo 未配置)"
 if [[ -S /var/run/docker.sock && "${DOCKER_PROXY_ENABLED}" != "0" ]]; then
   if [[ "${DOCKER_ACL_OK:-0}" == "1" ]]; then
     echo "Docker socket ACL：$(getfacl -cp /var/run/docker.sock 2>/dev/null | tr '\n' ' ' || true)"

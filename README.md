@@ -284,7 +284,7 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 ```
 
-首次安装且尚未配置 `/etc/nas-monitor/wecom.env` 时，脚本会在终端询问一次企业微信
+首次安装且尚未配置 `/etc/nas-monitor/wecom-webhook` 时，脚本会在终端询问一次企业微信
 Webhook（不显示输入内容，可留空跳过）；非交互部署见下文“企业微信机器人推送”。
 
 方式二：使用离线发布包
@@ -364,7 +364,7 @@ sudo python3 server/nas_monitor.py \
 | `--port` | `8090` | 监听端口 |
 | `--interval` | `5` | 快速指标（CPU / 内存 / 温度 / 网络）刷新秒数 |
 | `--smart-interval` | `30` | SMART / ZFS 数据集 / 服务等慢指标刷新秒数 |
-| `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom.env`） |
+| `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom-webhook`） |
 
 自定义服务列表（`名称:unit` 或 `名称=unit`，逗号分隔）：
 
@@ -395,9 +395,11 @@ sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
 ```
 
 地址文件只放一行 Webhook URL，建议 `chmod 600`。安装脚本会把它写入
-`/etc/nas-monitor/wecom.env`（`600 root:root`），由 systemd 的
-`EnvironmentFile=` 读取；已有配置在升级时保留，不写入项目目录或 API。
-写入新地址后安装脚本会发送一条测试消息；手动修改 `wecom.env` 后需要
+`/etc/nas-monitor/wecom-webhook`（`600 root:root`，**只放 URL，不写变量名和等号**），
+由 systemd 的 `LoadCredential=` 交给服务；内容不进入进程环境变量，也不会被放进
+systemd 日志。已有配置在升级时保留，不写入项目目录或 API；旧格式的
+`/etc/nas-monitor/wecom.env` 会在重装时尝试迁移并清理。
+写入新地址后安装脚本会发送一条测试消息；手动修改 `wecom-webhook` 后需要
 `sudo systemctl restart nas-monitor`。也可单独测试：
 
 ```bash

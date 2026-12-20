@@ -2429,19 +2429,29 @@ def _default_state_path() -> Path:
     return Path(first) / "notify-state.json"
 
 
-def _read_wecom_config(path: str = "/etc/nas-monitor/wecom.env") -> str:
+def _read_wecom_url(path: str) -> str:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
         return ""
     for line in text.splitlines():
         line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        if key.strip() == "HOMEPORT_WECOM_WEBHOOK":
-            return value.strip().strip('"').strip("'")
+        if line:
+            return line
     return ""
+
+
+def _resolve_wecom_webhook() -> str:
+    """Prefer systemd's credential, then the plain URL file, then env."""
+    credential_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if credential_dir:
+        url = _read_wecom_url(str(Path(credential_dir) / "wecom-webhook"))
+        if url:
+            return url
+    url = os.environ.get("HOMEPORT_WECOM_WEBHOOK", "").strip()
+    if url:
+        return url
+    return _read_wecom_url("/etc/nas-monitor/wecom-webhook")
 
 
 def _post_wecom_text(webhook_url: str, content: str) -> bool:
@@ -2828,7 +2838,7 @@ class Collector:
         self._fast_ms = 0
         self.slow_budget = max(6.0, min(25.0, self.smart_interval * 0.6))
         self._notifier: Notifier | None = None
-        webhook_url = os.environ.get("HOMEPORT_WECOM_WEBHOOK", "").strip()
+        webhook_url = _resolve_wecom_webhook()
         if webhook_url:
             try:
                 self._notifier = Notifier(webhook_url)
@@ -3153,7 +3163,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.test_notify:
-        webhook = os.environ.get("HOMEPORT_WECOM_WEBHOOK", "").strip() or _read_wecom_config()
+        webhook = _resolve_wecom_webhook()
         if not webhook:
             print("未找到企业微信 Webhook 配置。")
             raise SystemExit(1)
