@@ -253,6 +253,89 @@ def iso_now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def iso_at(timestamp) -> str | None:
+    try:
+        value = float(timestamp)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds")
+
+
+def _parse_iso_timestamp(value) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value) or None
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _freshness_state(raw, now: float | None = None) -> dict:
+    """Evaluate data freshness from the timestamps stored in snapshot meta."""
+    now = time.time() if now is None else float(now)
+    if not isinstance(raw, dict) or not raw:
+        return {
+            "level": "ok",
+            "fastStale": False,
+            "slowStale": False,
+            "smartReady": True,
+            "fastAgeSeconds": None,
+            "slowAgeSeconds": None,
+        }
+
+    fast_at = _parse_iso_timestamp(raw.get("fastAt"))
+    slow_attempt_at = _parse_iso_timestamp(raw.get("slowAttemptAt"))
+    slow_at = _parse_iso_timestamp(raw.get("slowAt"))
+    fast_max = max(15, int(as_float(raw.get("fastMaxAgeSeconds"), 15) or 15))
+    slow_max = max(30, int(as_float(raw.get("slowMaxAgeSeconds"), 90) or 90))
+    smart_ready = bool(raw.get("smartReady", True))
+
+    fast_age = max(0.0, now - fast_at) if fast_at is not None else None
+    slow_age = max(0.0, now - slow_at) if slow_at is not None else None
+    fast_stale = fast_at is None or now - fast_at > fast_max
+    if smart_ready:
+        slow_stale = slow_at is None or now - slow_at > slow_max
+    elif slow_attempt_at is not None:
+        slow_stale = now - slow_attempt_at > slow_max
+    else:
+        slow_stale = False
+
+    if fast_stale:
+        level = "stale"
+    elif smart_ready:
+        level = "degraded" if slow_stale else "ok"
+    else:
+        level = "degraded" if slow_stale else "warming"
+
+    return {
+        "level": level,
+        "fastStale": fast_stale,
+        "slowStale": slow_stale,
+        "smartReady": smart_ready,
+        "fastAgeSeconds": round(fast_age, 1) if fast_age is not None else None,
+        "slowAgeSeconds": round(slow_age, 1) if slow_age is not None else None,
+        "fastMaxAgeSeconds": fast_max,
+        "slowMaxAgeSeconds": slow_max,
+    }
+
+
+def decorate_snapshot_freshness(snapshot: dict, now: float | None = None) -> dict:
+    """Return a copy of snapshot with freshness evaluated at request time."""
+    data = dict(snapshot)
+    meta = dict(snapshot.get("meta") or {})
+    raw = meta.get("freshness")
+    if isinstance(raw, dict) and raw:
+        freshness = dict(raw)
+        freshness.update(_freshness_state(raw, now))
+        meta["freshness"] = freshness
+    data["meta"] = meta
+    return data
+
+
 def safe_percent(value, total) -> float:
     try:
         total_value = float(total)
@@ -1349,6 +1432,21 @@ def smart_error_text(message: str) -> str:
     return "未读取到 SMART 数据：可能被 USB / RAID 控制器拦截，或设备未启用 SMART。"
 
 
+def parse_self_test_status(status_text: str) -> str | None:
+    """Translate smartctl's self-test status text without trusting 'completed'."""
+    text = str(status_text or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if "without error" in lowered:
+        return "最近自检通过"
+    if any(word in lowered for word in ("fail", "error", "abort", "interrupt", "damage", "unknown")):
+        return "最近自检失败"
+    if "in progress" in lowered:
+        return "自检进行中"
+    return text
+
+
 def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dict:
     if not re.fullmatch(r"/dev/[A-Za-z0-9._-]+", device):
         return {
@@ -1382,7 +1480,7 @@ def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dic
         args = [smartctl]
         if is_sata:
             # Do not spin up a standby disk just to read SMART.
-            args.extend(["-n", "standby,0"])
+            args.extend(["-n", "standby"])
         args.extend(["-a", "-j"])
         if device_type:
             args.extend(["-d", device_type])
@@ -1394,8 +1492,14 @@ def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dic
         except ValueError:
             parsed = None
         combined = ((output or "") + "\n" + (error or "")).lower()
-        if code == 2 and not smart_payload_has_data(parsed) and ("standby" in combined or "sleep mode" in combined):
+        if (
+            code in (0, 2)
+            and not smart_payload_has_data(parsed)
+            and ("in standby" in combined or "standby mode" in combined or "sleep mode" in combined)
+        ):
             # smartctl -n standby exits with status 2 without waking the disk.
+            # Some versions still return 0, but only trust an explicit standby
+            # message so permission/transport failures are not mistaken for it.
             return {"standby": True}
         if parsed:
             payload = parsed
@@ -1664,12 +1768,7 @@ def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dic
     test_log = ((payload.get("ata_smart_self_test_log") or {}).get("standard") or {}).get("table") or []
     if test_log:
         status_text = str((test_log[0].get("status") or {}).get("string") or "")
-        if "without error" in status_text.lower() or "completed" in status_text.lower():
-            last_test = "最近自检通过"
-        elif "fail" in status_text.lower():
-            last_test = "最近自检失败"
-        elif status_text:
-            last_test = status_text
+        last_test = parse_self_test_status(status_text)
 
     return {
         "model": (model or "").strip() or None,
@@ -1924,6 +2023,16 @@ def pool_alert_detail(pool: dict) -> str:
     return "请运行 zpool status -v 检查设备状态。"
 
 
+def zfs_data_error_state(pool: dict) -> tuple[str, str]:
+    """Return (state, text): errors, none, or unknown for zpool status errors."""
+    raw = str(pool.get("errors") or "").strip()
+    if not raw:
+        return "unknown", ""
+    if "no known data errors" in raw.lower():
+        return "none", ""
+    return "errors", raw
+
+
 def derive_alerts(snapshot: dict) -> list[dict]:
     alerts = []
     storage = snapshot.get("storage", {})
@@ -1977,6 +2086,24 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 "source": "ZFS",
                 "key": "zfs:pool:" + str(pool.get("name")) + ":scan",
             })
+        if not warming:
+            error_state, error_text = zfs_data_error_state(pool)
+            if error_state == "errors":
+                alerts.append({
+                    "severity": "critical",
+                    "title": "存储池 " + str(pool.get("name")) + " 存在 ZFS 数据错误",
+                    "detail": _shorten(_plain_text(error_text), 300),
+                    "source": "ZFS",
+                    "key": "zfs:pool:" + str(pool.get("name")) + ":errors",
+                })
+            elif error_state == "unknown":
+                alerts.append({
+                    "severity": "warning",
+                    "title": "存储池 " + str(pool.get("name")) + " 数据错误状态未知",
+                    "detail": "未能读取 zpool status 的 errors 字段，无法确认数据完整性；请运行 zpool status -v 检查。",
+                    "source": "ZFS",
+                    "key": "zfs:pool:" + str(pool.get("name")) + ":errors",
+                })
 
     for disk in storage.get("disks", []):
         issues = disk.get("issues") or []
@@ -2163,6 +2290,101 @@ def _notifiable_alerts(snapshot: dict) -> dict[str, dict]:
     return active
 
 
+def _recovery_confirmed(key: str, snapshot: dict) -> bool:
+    """Require a fresh, positive normal observation before clearing an alert."""
+    meta = snapshot.get("meta") or {}
+    freshness = _freshness_state(meta.get("freshness"))
+    if freshness.get("fastStale"):
+        return False
+    slow_ok = (
+        not freshness.get("slowStale")
+        and bool(freshness.get("smartReady", True))
+        and bool(meta.get("smartReady", True))
+        and not str((meta.get("freshness") or {}).get("slowError") or "").strip()
+    )
+    storage = snapshot.get("storage") or {}
+
+    if key.startswith("smart:disk:"):
+        if not slow_ok or not meta.get("smartReady", True):
+            return False
+        disk_id = key[len("smart:disk:"):]
+        disk = next((item for item in (storage.get("disks") or []) if item.get("id") == disk_id), None)
+        return bool(
+            disk
+            and not disk.get("standby")
+            and disk.get("smartAvailable") is not False
+            and disk.get("health") == "PASSED"
+            and not (disk.get("issues") or [])
+        )
+
+    if key.startswith("zfs:pool:"):
+        if not slow_ok:
+            return False
+        remainder = key[len("zfs:pool:"):]
+        pool_name, separator, field = remainder.rpartition(":")
+        if not separator:
+            return False
+        pool = next((item for item in (storage.get("pools") or []) if item.get("name") == pool_name), None)
+        if not pool or str(pool.get("health") or "").upper() != "ONLINE":
+            return False
+        if field == "errors":
+            return zfs_data_error_state(pool)[0] == "none"
+        if field == "scan":
+            scan = pool.get("scan") or {}
+            return as_int(scan.get("errors"), 0) == 0
+        if field == "capacity":
+            capacity = as_float(pool.get("capacity"))
+            return capacity is not None and capacity < 85
+        return True
+
+    system = snapshot.get("system") or {}
+    thermal = snapshot.get("thermal") or {}
+    if key == "thermal:cpu":
+        return ((system.get("cpu") or {}).get("temperature")) is not None
+    if key == "thermal:gpu":
+        return ((system.get("gpu") or {}).get("temperature")) is not None
+    if key.startswith("thermal:disk:"):
+        if not slow_ok:
+            return False
+        disk_id = key[len("thermal:disk:"):]
+        disk = next((item for item in (storage.get("disks") or []) if item.get("id") == disk_id), None)
+        return bool(disk and disk.get("temperature") is not None)
+    if key.startswith("thermal:dimm:"):
+        label = key[len("thermal:dimm:"):]
+        return any(
+            sensor.get("label") == label and sensor.get("value") is not None
+            for sensor in (thermal.get("sensors") or [])
+        )
+    if key.startswith("voltage:"):
+        label = key[len("voltage:"):]
+        return any(
+            item.get("label") == label and item.get("value") is not None
+            for item in (thermal.get("voltages") or [])
+        )
+    optical = ((system.get("network") or {}).get("optical") or {})
+    if key == "optical:temperature":
+        return optical.get("temperature") is not None
+    if key == "optical:rx":
+        return optical.get("rxPowerDbm") is not None
+    if key == "system:memory":
+        return ((system.get("memory") or {}).get("percent")) is not None
+    if key == "ups:battery":
+        if not slow_ok:
+            return False
+        ups = (snapshot.get("power") or {}).get("ups")
+        return bool(ups and ups.get("status") == "online")
+    if key.startswith("storage:md:"):
+        if not slow_ok:
+            return False
+        name = key[len("storage:md:"):]
+        array = next((item for item in (storage.get("mdArrays") or []) if item.get("name") == name), None)
+        return bool(array and str(array.get("health") or "").upper() == "ONLINE")
+
+    # Unknown keys can still recover when the fast observation is fresh, but
+    # never while the whole snapshot is stale.
+    return freshness.get("level") != "stale"
+
+
 def _plain_text(value) -> str:
     return " ".join(str(value or "").split())
 
@@ -2282,14 +2504,14 @@ def _format_alert_message(
     return "\n".join(lines)
 
 
-def _format_daily_status(snapshot: dict, timestamp: float) -> str:
+def _format_daily_status(snapshot: dict, timestamp: float, active_alerts: dict | None = None) -> str:
     meta = snapshot.get("meta") or {}
     system = snapshot.get("system") or {}
     storage = snapshot.get("storage") or {}
     hostname = str(meta.get("hostname") or socket.gethostname())
     lines = ["【HOMEPORT 每日状态】" + hostname, "时间：" + _format_time(timestamp)]
 
-    alerts = _notifiable_alerts(snapshot)
+    alerts = _notifiable_alerts(snapshot) if active_alerts is None else active_alerts
     if alerts:
         titles = [_plain_text(item.get("title")) for item in alerts.values()]
         preview = "、".join(titles[:3]) + (" 等" if len(titles) > 3 else "")
@@ -2555,6 +2777,8 @@ class Notifier:
                     "detail": str(item.get("detail") or "").strip(),
                     "source": str(item.get("source") or "").strip(),
                     "since": as_float(item.get("since"), 0) or 0,
+                    "baseTitle": str(item.get("baseTitle") or title).strip(),
+                    "unknown": bool(item.get("unknown")),
                 }
         last_alert = as_float(data.get("lastAlertSent"))
         if last_alert is not None:
@@ -2622,6 +2846,22 @@ class Notifier:
             entry["since"] = since if since and since > 0 else now
             current_with_since[key] = entry
 
+        # A missing alert is not automatically a recovery: if the source is
+        # unreadable or the device disappeared, keep the alert and mark it
+        # unknown until a fresh normal sample confirms the change.
+        for key, item in previous.items():
+            if key in current_with_since:
+                continue
+            if _recovery_confirmed(key, snapshot):
+                continue
+            held = dict(item)
+            if not held.get("unknown"):
+                held["baseTitle"] = str(held.get("title") or "异常").strip()
+                held["unknown"] = True
+                held["title"] = held["baseTitle"] + "（当前状态未知）"
+                held["detail"] = "未取得新的正常观测，保留上次告警；请检查采集状态或设备连接。"
+            current_with_since[key] = held
+
         def signature(mapping):
             return {
                 key: (item.get("severity"), item.get("title"))
@@ -2641,7 +2881,11 @@ class Notifier:
 
         if mode is not None:
             recovered = [
-                item for key, item in previous.items()
+                {
+                    **dict(item),
+                    "title": item.get("baseTitle") or item.get("title"),
+                }
+                for key, item in previous.items()
                 if key not in current_with_since
             ]
             content = _format_alert_message(
@@ -2660,7 +2904,7 @@ class Notifier:
         local = time.localtime(now)
         today = time.strftime("%Y-%m-%d", local)
         if local.tm_hour >= self._daily_hour and self._state.get("lastDaily") != today:
-            content = _format_daily_status(snapshot, now)
+            content = _format_daily_status(snapshot, now, current_with_since)
             if self._send_notification(content):
                 self._state["lastDaily"] = today
                 self._save_state()
@@ -2677,7 +2921,14 @@ class Notifier:
         return _post_wecom_text(self._webhook, content)
 
 
-def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int, slow_ms: int | None = None) -> dict:
+def build_snapshot(
+    fast: dict,
+    slow: dict,
+    history: dict,
+    collector_ms: int,
+    slow_ms: int | None = None,
+    freshness: dict | None = None,
+) -> dict:
     sensors = [dict(item) for item in (fast.get("sensors") or [])]
     fans = [dict(item) for item in (fast.get("fans") or [])]
     disks = [dict(item) for item in (slow.get("disks") or [])]
@@ -2768,6 +3019,23 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int, slo
             smart_summary["unknown"] += 1
 
     uptime, boot_time = fast.get("uptime", (0, iso_now()))
+    smart_ready = bool(slow.get("disks") is not None and slow.get("completed"))
+    refresh_seconds = as_int(fast.get("interval"), DEFAULT_INTERVAL) or DEFAULT_INTERVAL
+    smart_interval = as_int(fast.get("smartInterval"), DEFAULT_SMART_INTERVAL) or DEFAULT_SMART_INTERVAL
+    if isinstance(freshness, dict):
+        freshness = dict(freshness)
+    else:
+        now_text = iso_now()
+        freshness = {
+            "fastAt": now_text,
+            "slowAt": now_text if smart_ready else None,
+            "slowAttemptAt": now_text if smart_ready else None,
+            "slowError": None,
+        }
+    freshness["smartReady"] = smart_ready
+    freshness.setdefault("fastMaxAgeSeconds", max(15, int(refresh_seconds) * 3))
+    freshness.setdefault("slowMaxAgeSeconds", max(90, int(smart_interval) * 3))
+    freshness.update(_freshness_state(freshness))
     meta = {
         "hostname": fast.get("hostname") or socket.gethostname(),
         "displayName": (fast.get("hostname") or socket.gethostname()).split(".")[0].upper(),
@@ -2777,10 +3045,12 @@ def build_snapshot(fast: dict, slow: dict, history: dict, collector_ms: int, slo
         "source": "live",
         "collectorMs": collector_ms,
         "slowMs": slow_ms,
-        "refreshSeconds": fast.get("interval", DEFAULT_INTERVAL),
+        "refreshSeconds": refresh_seconds,
         "ip": (network or {}).get("ip"),
         "version": VERSION,
-        "smartReady": bool(slow.get("disks") is not None and slow.get("completed")),
+        "smartReady": smart_ready,
+        "smartIntervalSeconds": smart_interval,
+        "freshness": freshness,
     }
 
     snapshot = {
@@ -2830,7 +3100,10 @@ class Collector:
         self._rapl_tracker = RaplTracker()
         self._network_tracker = NetworkTracker()
         self._slow: dict = {"disks": None, "pools": [], "services": [], "mdArrays": [], "docker": {}, "system": {}, "ups": None, "completed": False}
-        self._slow_at = 0.0
+        self._slow_attempt_at = 0.0
+        self._slow_success_at = 0.0
+        self._slow_error = ""
+        self._fast_at = 0.0
         self._slow_inflight = False
         self._slow_thread: threading.Thread | None = None
         self._slow_ms: int | None = None
@@ -2866,7 +3139,14 @@ class Collector:
         with self._lock:
             return self._snapshot
 
-    def _publish(self, fast: dict, slow: dict, collector_ms: int, slow_ms: int | None = None) -> None:
+    def _publish(
+        self,
+        fast: dict,
+        slow: dict,
+        collector_ms: int,
+        slow_ms: int | None = None,
+        fast_at: float | None = None,
+    ) -> None:
         with self._publish_lock:
             with self._history_lock:
                 history_items = list(self._history)
@@ -2877,7 +3157,14 @@ class Collector:
                 "rx": [item["rx"] for item in history_items],
                 "tx": [item["tx"] for item in history_items],
             }
-            snapshot = build_snapshot(fast, slow, history, collector_ms, slow_ms)
+            with self._slow_lock:
+                freshness = {
+                    "fastAt": iso_at(fast_at or time.time()),
+                    "slowAt": iso_at(self._slow_success_at),
+                    "slowAttemptAt": iso_at(self._slow_attempt_at),
+                    "slowError": self._slow_error or None,
+                }
+            snapshot = build_snapshot(fast, slow, history, collector_ms, slow_ms, freshness)
             with self._lock:
                 self._snapshot = snapshot
             self._fast_ready.set()
@@ -2935,6 +3222,7 @@ class Collector:
             "arc": arc,
             "pools": pools,
             "interval": self.interval,
+            "smartInterval": self.smart_interval,
         }
 
     def _collect_slow(self, fast: dict, previous_disks: list[dict]) -> dict:
@@ -2970,22 +3258,33 @@ class Collector:
             duration = int((time.monotonic() - started) * 1000)
             with self._slow_lock:
                 self._slow = slow
-                self._slow_at = time.time()
+                self._slow_attempt_at = time.time()
+                self._slow_success_at = self._slow_attempt_at
+                self._slow_error = ""
                 self._slow_ms = duration
                 latest = self._fast
+                latest_fast_at = self._fast_at
                 latest_ms = self._fast_ms
         except Exception as exc:
             print("[collector] slow error:", exc, flush=True)
             with self._slow_lock:
-                self._slow_at = time.time()
+                self._slow_attempt_at = time.time()
+                self._slow_error = (type(exc).__name__ + ": " + str(exc))[:300]
                 latest = None
+                latest_fast_at = None
                 duration = None
         finally:
             with self._slow_lock:
                 self._slow_inflight = False
         if slow is not None and latest is not None:
             try:
-                self._publish(latest, self._merge_slow(slow, latest), latest_ms, slow_ms=duration)
+                self._publish(
+                    latest,
+                    self._merge_slow(slow, latest),
+                    latest_ms,
+                    slow_ms=duration,
+                    fast_at=latest_fast_at,
+                )
             except Exception as exc:
                 print("[collector] publish error:", exc, flush=True)
 
@@ -3008,15 +3307,16 @@ class Collector:
                 with self._slow_lock:
                     slow = dict(self._slow)
                     self._fast = fast
+                    self._fast_at = now
                     self._fast_ms = fast_ms
-                    due = slow.get("disks") is None or (now - self._slow_at) >= self.smart_interval
+                    due = slow.get("disks") is None or (now - self._slow_attempt_at) >= self.smart_interval
                     start_slow = due and not self._slow_inflight
                     if start_slow:
                         self._slow_inflight = True
                     slow_ms = self._slow_ms
                 # Publish fast data immediately; cached SMART/ZFS is merged in.
                 slow = self._merge_slow(slow, fast)
-                self._publish(fast, slow, fast_ms, slow_ms=slow_ms)
+                self._publish(fast, slow, fast_ms, slow_ms=slow_ms, fast_at=now)
                 if start_slow:
                     thread = threading.Thread(target=self._slow_worker, args=(fast,), name="homeport-slow", daemon=True)
                     self._slow_thread = thread
@@ -3123,14 +3423,21 @@ class MonitorHandler(BaseHTTPRequestHandler):
             if snapshot is None:
                 self._json(503, {"error": "collector warming up", "retryAfter": 3})
                 return
-            self._json(200, snapshot)
+            self._json(200, decorate_snapshot_freshness(snapshot))
             return
         if path == "/api/health":
             snapshot = self.server.collector.get_snapshot(0.1)
-            self._json(200 if snapshot else 503, {
-                "status": "ok" if snapshot else "warming",
+            if snapshot is None:
+                self._json(503, {"status": "warming", "version": VERSION, "generatedAt": None})
+                return
+            snapshot = decorate_snapshot_freshness(snapshot)
+            freshness = (snapshot.get("meta") or {}).get("freshness") or {}
+            level = str(freshness.get("level") or "ok")
+            self._json(503 if level in ("stale", "warming") else 200, {
+                "status": level,
                 "version": VERSION,
-                "generatedAt": snapshot.get("meta", {}).get("generatedAt") if snapshot else None,
+                "generatedAt": (snapshot.get("meta") or {}).get("generatedAt"),
+                "freshness": freshness,
             })
             return
         self._static(path)

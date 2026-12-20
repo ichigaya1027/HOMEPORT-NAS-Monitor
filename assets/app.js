@@ -67,6 +67,21 @@
     return Math.min(max, Math.max(min, value));
   }
 
+  function snapshotFreshness() {
+    const freshness = state.snapshot && state.snapshot.meta ? state.snapshot.meta.freshness : null;
+    return freshness && typeof freshness === "object" ? freshness : null;
+  }
+
+  function dataAgeSeconds(useSlow) {
+    const freshness = snapshotFreshness();
+    const fallback = Math.max(0, Math.round((Date.now() - state.receivedAt) / 1000));
+    if (!freshness) return fallback;
+    const stamp = useSlow ? freshness.slowAt : (freshness.fastAt || (state.snapshot.meta && state.snapshot.meta.generatedAt));
+    const parsed = stamp ? Date.parse(stamp) : NaN;
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.max(0, Math.round((Date.now() - parsed) / 1000));
+  }
+
   function number(value, fallback) {
     if (value === null || value === undefined || value === "") return fallback === undefined ? null : fallback;
     const parsed = typeof value === "number" ? value : Number(value);
@@ -489,12 +504,24 @@
       return;
     }
     if (mode === "stale") {
-      const age = Math.max(0, Math.round((Date.now() - state.receivedAt) / 1000));
+      const age = dataAgeSeconds(false);
       banner.hidden = false;
-      text.textContent = "采集服务暂不可用，页面保留最后同步的数据（" + age + " 秒前），正在自动重试。";
+      text.textContent = "采集数据已过期（最后成功 " + age + " 秒前），页面保留最后一次数据，正在自动重试。";
       retry.hidden = false;
       setText("heroSourcePill", "实时数据 · 已过期");
       setText("footerSource", "实时采集 API（已过期）");
+      return;
+    }
+    if (mode === "degraded") {
+      const age = dataAgeSeconds(true);
+      const freshness = snapshotFreshness();
+      const slowAgeText = freshness && freshness.slowAt ? "最后成功 " + age + " 秒前" : "尚无成功采集";
+      const host = freshness && freshness.slowError ? "，最近一次失败：" + String(freshness.slowError).slice(0, 80) : "";
+      banner.hidden = false;
+      text.textContent = "SMART / ZFS 数据已过期（" + slowAgeText + host + "），CPU 与内存仍为实时。";
+      retry.hidden = false;
+      setText("heroSourcePill", "实时数据 · SMART 已过期");
+      setText("footerSource", "实时采集 API（SMART 已过期）");
       return;
     }
     if (mode === "warming") {
@@ -573,19 +600,23 @@
       }
       const payload = await response.json();
       if (!payload || !payload.meta) throw new Error("invalid payload");
-      state.mode = "live";
       state.demoReason = null;
       state.offlineTicks = 0;
       state.snapshot = normalizeSnapshot(payload);
       state.receivedAt = Date.now();
+      const freshness = snapshotFreshness();
+      if (freshness && freshness.level === "stale") state.mode = "stale";
+      else if (freshness && freshness.level === "degraded") state.mode = "degraded";
+      else if (freshness && freshness.level === "warming") state.mode = "warming";
+      else state.mode = "live";
       state.lastSync = new Date(state.snapshot.meta.generatedAt || Date.now());
       state.refreshSeconds = clamp(number(state.snapshot.meta.refreshSeconds, DEFAULT_REFRESH) || DEFAULT_REFRESH, 2, 60);
       state.countdown = state.refreshSeconds;
       renderAll();
       updateModeBanner();
-      if (manual) showToast("已刷新 · " + formatTime(state.lastSync));
+      if (manual) showToast((state.mode === "stale" || state.mode === "degraded" ? "已刷新（数据未完全更新） · " : "已刷新 · ") + formatTime(state.lastSync));
     } catch (error) {
-      if (state.mode === "live" || state.mode === "stale") {
+      if (state.mode === "live" || state.mode === "degraded" || state.mode === "stale" || (state.mode === "warming" && state.snapshot)) {
         state.mode = "stale";
         if (manual) showToast("刷新失败，保留最后一份实时数据");
       } else if (state.mode === "demo") {
@@ -647,8 +678,10 @@
     } else if (state.mode === "warming") {
       element.textContent = "采集器预热中 · " + seconds + "s 后重试";
     } else if (state.mode === "stale") {
-      const age = Math.max(0, Math.round((Date.now() - state.receivedAt) / 1000));
-      element.textContent = "数据已 " + age + " 秒未更新 · " + seconds + "s 后重试";
+      element.textContent = "数据已 " + dataAgeSeconds(false) + " 秒未更新 · " + seconds + "s 后重试";
+    } else if (state.mode === "degraded") {
+      const slowFreshness = snapshotFreshness();
+      element.textContent = (slowFreshness && slowFreshness.slowAt ? "SMART / ZFS 已 " + dataAgeSeconds(true) + " 秒未更新" : "SMART / ZFS 尚无成功采集") + " · " + seconds + "s 后重试";
     } else if (state.mode === "error") {
       element.textContent = "连接失败 · " + seconds + "s 后重试";
     } else if (state.mode === "demo") {
@@ -692,8 +725,10 @@
     const system = state.snapshot.system;
     const network = system.network;
     setText("hostMeta", [system.os || "Linux", network && network.ip].filter(Boolean).join(" · "));
+    const freshness = snapshotFreshness();
+    const effectiveSeverity = severity !== "critical" && severity !== "warning" && freshness && freshness.level !== "ok" ? "warning" : severity;
     const dot = $("#headerStatusDot");
-    if (dot) dot.className = "status-dot " + statusDotClass(severity);
+    if (dot) dot.className = "status-dot " + statusDotClass(effectiveSeverity);
   }
 
   function renderHero() {
@@ -706,10 +741,15 @@
     const severity = highestSeverity(snapshot.alerts);
     const alertCount = snapshot.alerts.filter(function (alert) { return alert.severity !== "info"; }).length;
 
+    const freshness = snapshotFreshness();
+    const freshnessLevel = freshness ? freshness.level : "ok";
     let title = "所有系统运行正常";
     if (state.mode === "loading") title = "正在读取系统状态";
     else if (severity === "critical") title = "系统异常，请立即检查";
     else if (severity === "warning") title = alertCount + " 项需要关注";
+    else if (state.mode === "warming") title = "正在读取 SMART / ZFS 数据";
+    else if (freshnessLevel === "stale") title = "监控数据已过期";
+    else if (freshnessLevel === "degraded") title = "SMART / ZFS 数据已过期";
     else if (severity === "info") title = "系统运行中，部分数据不可用";
     const titleElement = $("#heroTitle");
     if (titleElement) {
@@ -721,14 +761,21 @@
 
     const statusPill = $("#heroStatusPill");
     if (statusPill) {
-      statusPill.className = "pill " + (severity === "critical" ? "pill--critical" : severity === "warning" ? "pill--warning" : severity === "info" ? "pill--info" : "pill--good");
-      statusPill.textContent = severity === "critical" ? "存在异常" : severity === "warning" ? "需要关注" : severity === "info" ? "数据不完整" : "运行正常";
+      let effective = severity;
+      if (severity !== "critical" && severity !== "warning" && (freshnessLevel === "stale" || freshnessLevel === "degraded")) effective = "warning";
+      if (freshnessLevel === "warming" && severity !== "critical" && severity !== "warning") effective = "info";
+      statusPill.className = "pill " + (effective === "critical" ? "pill--critical" : effective === "warning" ? "pill--warning" : effective === "info" ? "pill--info" : "pill--good");
+      statusPill.textContent = effective === "critical" ? "存在异常" : effective === "warning" ? (severity === "critical" || severity === "warning" ? "需要关注" : "数据过期") : effective === "info" ? (freshnessLevel === "warming" ? "预热中" : "数据不完整") : "运行正常";
     }
     const sourcePill = $("#heroSourcePill");
     if (sourcePill) {
       const primaryPool = snapshot.storage.pools[0];
       sourcePill.className = "pill pill--ghost";
-      sourcePill.textContent = primaryPool ? "ZFS " + poolHealthLabel(primaryPool.health) : (state.mode === "demo" ? "演示数据" : state.mode === "stale" ? "实时数据 · 已过期" : "实时数据");
+      sourcePill.textContent = state.mode === "stale" ? "实时数据 · 已过期"
+        : state.mode === "degraded" ? "实时数据 · SMART 已过期"
+        : state.mode === "warming" ? "采集器预热中"
+        : state.mode === "demo" ? "演示数据"
+        : primaryPool ? "ZFS " + poolHealthLabel(primaryPool.health) : "实时数据";
     }
 
     const cpuUsage = number(cpu.usage);
@@ -967,7 +1014,8 @@
     }
     const collector = number(state.snapshot.meta.collectorMs);
     const slow = number(state.snapshot.meta.slowMs);
-    setText("configFoot", "采集 " + (collector !== null ? collector + " ms" : "—") + (slow !== null ? " · SMART " + slow + " ms" : "") + " · " + (state.mode === "live" ? "实时数据" : state.mode === "stale" ? "数据已过期" : "演示数据"));
+    const modeLabel = state.mode === "live" ? "实时数据" : state.mode === "stale" ? "数据已过期" : state.mode === "degraded" ? "SMART / ZFS 已过期" : state.mode === "warming" ? "预热中" : "演示数据";
+    setText("configFoot", "采集 " + (collector !== null ? collector + " ms" : "—") + (slow !== null ? " · SMART " + slow + " ms" : "") + " · " + modeLabel);
   }
 
   /* ------------------------------------------------------------------ */
@@ -1262,14 +1310,9 @@
       }
     }
 
-    const signature = state.mode + "|" + disks.map(function (disk) {
-      return [
-        disk.id, disk.health, disk.smartAvailable ? 1 : 0, number(disk.temperature),
-        disk.tempSeverity || "", disk.powerOnHours, disk.errorCount, disk.sparePercent,
-        disk.wearPercent, (disk.issues || []).length, (disk.attributes || []).length,
-        disk.role, disk.pool, disk.model, disk.serial, disk.standby ? 1 : 0, disk.smartError
-      ].join(":");
-    }).join("|");
+    // Cover every displayed field, including raw SMART values, self-test
+    // results and history entries; counting arrays can miss value-only updates.
+    const signature = state.mode + "|" + JSON.stringify(disks);
     const focusedDisk = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute("data-disk-id");
     const list = $("#diskList");
     if (!list) return;
@@ -1544,7 +1587,8 @@
 
   function renderFooter() {
     const meta = state.snapshot.meta;
-    setText("footerSource", state.mode === "live" ? "实时采集 API" : state.mode === "stale" ? "实时采集 API（已过期）" : state.mode === "demo" ? "演示数据" : "实时采集 API");
+    const sourceLabel = state.mode === "live" ? "实时采集 API" : state.mode === "stale" ? "实时采集 API（已过期）" : state.mode === "degraded" ? "实时采集 API（SMART 已过期）" : state.mode === "demo" ? "演示数据" : "实时采集 API";
+    setText("footerSource", sourceLabel);
     setText("lastUpdated", "最后同步 " + formatTime(state.lastSync));
     const minutes = Math.max(1, Math.round(state.refreshSeconds));
     setText("trendWindowLabel", "近 " + minutes + " 分钟趋势");

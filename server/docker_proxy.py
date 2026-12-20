@@ -19,12 +19,14 @@ import http.client
 import json
 import os
 import socket
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 VERSION = "1.2.10"
 DOCKER_SOCKET = "/var/run/docker.sock"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_CLIENTS = 16
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -41,6 +43,8 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 class ProxyHandler(BaseHTTPRequestHandler):
     server_version = "HOMEPORT-DockerProxy/" + VERSION
     protocol_version = "HTTP/1.1"
+    # Bound how long an incomplete request can occupy a handler thread.
+    timeout = 10
 
     def log_message(self, fmt: str, *args) -> None:
         print("%s - %s" % (self.address_string(), fmt % args), flush=True)
@@ -118,10 +122,44 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.do_GET()
 
 
+class LimitedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, max_clients: int = MAX_CLIENTS) -> None:
+        self._client_slots = threading.BoundedSemaphore(max(1, int(max_clients)))
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._client_slots.acquire(blocking=False):
+            try:
+                request.settimeout(2.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._client_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._client_slots.release()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="HOMEPORT read-only Docker proxy")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=2377)
+    parser.add_argument("--max-clients", type=int, default=MAX_CLIENTS)
     args = parser.parse_args()
     loopback = args.host in ("localhost", "::1") or args.host.startswith("127.")
     if not loopback and os.environ.get("NAS_MONITOR_DOCKER_ALLOW_REMOTE") != "1":
@@ -129,7 +167,7 @@ def main() -> None:
             "refusing to listen on non-loopback host %r; "
             "set NAS_MONITOR_DOCKER_ALLOW_REMOTE=1 only if you really need remote access" % args.host
         )
-    server = ThreadingHTTPServer((args.host, args.port), ProxyHandler)
+    server = LimitedThreadingHTTPServer((args.host, args.port), ProxyHandler, args.max_clients)
     server.daemon_threads = True
     print("HOMEPORT Docker proxy %s on %s:%d" % (VERSION, args.host, args.port), flush=True)
     try:

@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Regression tests for the v1.2.10 static audit findings."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "server"))
+
+import docker_proxy  # noqa: E402
+import nas_monitor  # noqa: E402
+
+
+def fresh_meta(**overrides):
+    now = time.time()
+    freshness = {
+        "fastAt": nas_monitor.iso_at(now),
+        "slowAt": nas_monitor.iso_at(now),
+        "slowAttemptAt": nas_monitor.iso_at(now),
+        "slowError": None,
+        "fastMaxAgeSeconds": 15,
+        "slowMaxAgeSeconds": 90,
+        "smartReady": True,
+    }
+    freshness.update(overrides)
+    return {"hostname": "test", "smartReady": True, "freshness": freshness}
+
+
+class SelfTestParsingTests(unittest.TestCase):
+    def test_success_requires_without_error(self):
+        self.assertEqual(nas_monitor.parse_self_test_status("Completed without error"), "最近自检通过")
+
+    def test_read_failure_is_not_success(self):
+        self.assertEqual(nas_monitor.parse_self_test_status("Completed: read failure"), "最近自检失败")
+        self.assertEqual(nas_monitor.parse_self_test_status("Failed"), "最近自检失败")
+        self.assertEqual(nas_monitor.parse_self_test_status("Aborted by host"), "最近自检失败")
+
+    def test_in_progress_and_unknown_are_kept_distinct(self):
+        self.assertEqual(nas_monitor.parse_self_test_status("Self-test routine in progress..."), "自检进行中")
+        self.assertEqual(nas_monitor.parse_self_test_status("Completed"), "Completed")
+
+
+class StandbyDetectionTests(unittest.TestCase):
+    def test_standby_uses_default_exit_code_and_explicit_message(self):
+        calls = []
+
+        def fake_run(args, timeout=None):
+            calls.append(list(args))
+            return 2, "Device is in STANDBY mode, exit(2)", ""
+
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        with mock.patch.object(nas_monitor, "run", side_effect=fake_run):
+            result = nas_monitor.read_smart("/dev/sdb", "/usr/sbin/smartctl")
+
+        self.assertEqual(result, {"standby": True})
+        self.assertIn("standby", calls[0])
+        self.assertNotIn("standby,0", calls[0])
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
+    def test_permission_error_is_not_standby(self):
+        def fake_run(args, timeout=None):
+            return 2, "", "Permission denied"
+
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        with mock.patch.object(nas_monitor, "run", side_effect=fake_run):
+            result = nas_monitor.read_smart("/dev/sdb", "/usr/sbin/smartctl")
+
+        self.assertNotIn("standby", result)
+        self.assertFalse(result.get("smartAvailable"))
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
+
+class ZfsDataErrorTests(unittest.TestCase):
+    def _alerts(self, pool):
+        snapshot = {
+            "meta": {"smartReady": True, "freshness": fresh_meta()},
+            "storage": {"pools": [pool], "disks": []},
+            "system": {},
+            "thermal": {},
+            "power": {},
+        }
+        return nas_monitor.derive_alerts(snapshot)
+
+    def test_permanent_error_enters_total_alerts(self):
+        pool = {
+            "name": "tank",
+            "health": "ONLINE",
+            "capacity": 50,
+            "errors": "Permanent errors have been detected in the following files:\n/tank/movie.mkv",
+        }
+        alerts = self._alerts(pool)
+        match = [item for item in alerts if item.get("key") == "zfs:pool:tank:errors"]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0]["severity"], "critical")
+
+    def test_explicit_no_errors_is_clean(self):
+        pool = {"name": "tank", "health": "ONLINE", "capacity": 50, "errors": "No known data errors"}
+        alerts = self._alerts(pool)
+        self.assertFalse(any(item.get("key") == "zfs:pool:tank:errors" for item in alerts))
+
+    def test_missing_error_status_is_not_treated_as_clean(self):
+        pool = {"name": "tank", "health": "ONLINE", "capacity": 50}
+        alerts = self._alerts(pool)
+        match = [item for item in alerts if item.get("key") == "zfs:pool:tank:errors"]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0]["severity"], "warning")
+
+
+class FreshnessTests(unittest.TestCase):
+    NOW = 2_000_000_000.0
+
+    def state(self, **raw):
+        base = {
+            "fastAt": nas_monitor.iso_at(self.NOW),
+            "slowAt": nas_monitor.iso_at(self.NOW),
+            "slowAttemptAt": nas_monitor.iso_at(self.NOW),
+            "smartReady": True,
+            "fastMaxAgeSeconds": 15,
+            "slowMaxAgeSeconds": 90,
+        }
+        base.update(raw)
+        return nas_monitor._freshness_state(base, self.NOW)
+
+    def test_normal(self):
+        self.assertEqual(self.state()["level"], "ok")
+
+    def test_stale_fast_data(self):
+        state = self.state(fastAt=nas_monitor.iso_at(self.NOW - 20))
+        self.assertEqual(state["level"], "stale")
+        self.assertTrue(state["fastStale"])
+
+    def test_stale_slow_data(self):
+        state = self.state(slowAt=nas_monitor.iso_at(self.NOW - 100))
+        self.assertEqual(state["level"], "degraded")
+        self.assertTrue(state["slowStale"])
+
+    def test_first_slow_pass(self):
+        warming = self.state(smartReady=False, slowAt=None, slowAttemptAt=nas_monitor.iso_at(self.NOW - 5))
+        self.assertEqual(warming["level"], "warming")
+        stuck = self.state(smartReady=False, slowAt=None, slowAttemptAt=nas_monitor.iso_at(self.NOW - 100))
+        self.assertEqual(stuck["level"], "degraded")
+
+    def test_request_time_decoration_recomputes_old_snapshot(self):
+        snapshot = {"meta": {"freshness": {
+            "fastAt": nas_monitor.iso_at(self.NOW - 100),
+            "slowAt": nas_monitor.iso_at(self.NOW - 100),
+            "smartReady": True,
+            "level": "ok",
+            "fastMaxAgeSeconds": 15,
+            "slowMaxAgeSeconds": 90,
+        }}}
+        decorated = nas_monitor.decorate_snapshot_freshness(snapshot, self.NOW)
+        self.assertEqual(decorated["meta"]["freshness"]["level"], "stale")
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_smart_failure_holds_alert_then_confirms_recovery(self):
+        clock = [datetime(2026, 12, 20, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                "https://example.invalid/webhook",
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            notifier._send_notification = lambda content: sent.append(content) or True
+
+            alert_snapshot = {
+                "meta": fresh_meta(),
+                "storage": {"disks": [{"id": "sda", "health": "WARNING", "issues": [{"name": "x"}]}]},
+                "alerts": [{
+                    "severity": "warning",
+                    "title": "硬盘 sda 出现 SMART 异常",
+                    "detail": "old failure",
+                    "source": "SMART",
+                    "key": "smart:disk:sda",
+                }],
+            }
+            notifier._process(alert_snapshot)
+            self.assertTrue(sent[0].startswith("【HOMEPORT 异常告警】"))
+
+            unavailable = {
+                "meta": fresh_meta(),
+                "storage": {"disks": [{
+                    "id": "sda", "health": "UNKNOWN", "smartAvailable": False, "issues": [],
+                }]},
+                "alerts": [],
+            }
+            clock[0] += 60
+            notifier._process(unavailable)
+            self.assertIn("当前状态未知", sent[-1])
+            self.assertNotIn("恢复通知", sent[-1])
+            self.assertIn("smart:disk:sda", notifier._state["alerts"])
+
+            recovered = {
+                "meta": fresh_meta(),
+                "storage": {"disks": [{
+                    "id": "sda", "health": "PASSED", "smartAvailable": True, "issues": [],
+                }]},
+                "alerts": [],
+            }
+            clock[0] += 60
+            notifier._process(recovered)
+            self.assertIn("恢复通知", sent[-1])
+            self.assertIn("硬盘 sda 出现 SMART 异常", sent[-1])
+            self.assertEqual(notifier._state["alerts"], {})
+
+    def test_zfs_error_needs_explicit_clean_status(self):
+        snapshot = {
+            "meta": fresh_meta(),
+            "storage": {"pools": [{"name": "tank", "health": "ONLINE"}]},
+        }
+        self.assertFalse(nas_monitor._recovery_confirmed("zfs:pool:tank:errors", snapshot))
+
+        snapshot["storage"]["pools"][0]["errors"] = "No known data errors"
+        self.assertTrue(nas_monitor._recovery_confirmed("zfs:pool:tank:errors", snapshot))
+
+    def test_failed_slow_collection_blocks_recovery(self):
+        snapshot = {
+            "meta": fresh_meta(slowError="RuntimeError: zpool failed"),
+            "storage": {
+                "disks": [{"id": "sda", "health": "PASSED", "smartAvailable": True, "issues": []}],
+                "pools": [{"name": "tank", "health": "ONLINE", "errors": "No known data errors"}],
+            },
+        }
+        self.assertFalse(nas_monitor._recovery_confirmed("smart:disk:sda", snapshot))
+        self.assertFalse(nas_monitor._recovery_confirmed("zfs:pool:tank:errors", snapshot))
+
+
+class DockerProxyLimitTests(unittest.TestCase):
+    def test_client_read_timeout_and_bounded_server(self):
+        self.assertEqual(docker_proxy.ProxyHandler.timeout, 10)
+        server = docker_proxy.LimitedThreadingHTTPServer(
+            ("127.0.0.1", 0), docker_proxy.ProxyHandler, max_clients=1
+        )
+        try:
+            self.assertIsNotNone(server._client_slots)
+        finally:
+            server.server_close()
+
+
+class ApiFreshnessTests(unittest.TestCase):
+    def test_stale_snapshot_is_not_reported_as_healthy(self):
+        now = time.time()
+        old = nas_monitor.iso_at(now - 100)
+        snapshot = {
+            "meta": {
+                "hostname": "test",
+                "smartReady": True,
+                "generatedAt": old,
+                "freshness": {
+                    "fastAt": old,
+                    "slowAt": old,
+                    "slowAttemptAt": old,
+                    "smartReady": True,
+                    "fastMaxAgeSeconds": 15,
+                    "slowMaxAgeSeconds": 90,
+                },
+            },
+            "alerts": [],
+        }
+
+        class FakeCollector:
+            def get_snapshot(self, timeout=0.1):
+                return snapshot
+
+        server = nas_monitor.MonitorHTTPServer(("127.0.0.1", 0), nas_monitor.MonitorHandler, FakeCollector())
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            with urllib.request.urlopen(base + "/api/status", timeout=3) as response:
+                status_payload = nas_monitor.json.loads(response.read())
+            self.assertEqual(status_payload["meta"]["freshness"]["level"], "stale")
+
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(base + "/api/health", timeout=3)
+            self.assertEqual(caught.exception.code, 503)
+            health_payload = nas_monitor.json.loads(caught.exception.read())
+            self.assertEqual(health_payload["status"], "stale")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
