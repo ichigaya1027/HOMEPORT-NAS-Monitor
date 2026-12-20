@@ -47,7 +47,9 @@ class SelfTestParsingTests(unittest.TestCase):
 
     def test_in_progress_and_unknown_are_kept_distinct(self):
         self.assertEqual(nas_monitor.parse_self_test_status("Self-test routine in progress..."), "自检进行中")
-        self.assertEqual(nas_monitor.parse_self_test_status("Completed"), "Completed")
+        self.assertEqual(nas_monitor.parse_self_test_status("Completed"), "最近自检状态未知")
+        self.assertEqual(nas_monitor.parse_self_test_status("Unknown status"), "最近自检状态未知")
+        self.assertEqual(nas_monitor.parse_self_test_status("Completed: unknown failure"), "最近自检失败")
 
 
 class StandbyDetectionTests(unittest.TestCase):
@@ -111,6 +113,25 @@ class ZfsDataErrorTests(unittest.TestCase):
     def test_missing_error_status_is_not_treated_as_clean(self):
         pool = {"name": "tank", "health": "ONLINE", "capacity": 50}
         alerts = self._alerts(pool)
+        match = [item for item in alerts if item.get("key") == "zfs:pool:tank:errors"]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0]["severity"], "warning")
+
+    def test_fast_pool_does_not_preset_no_errors(self):
+        output = "tank\t1000\t500\t500\tONLINE\t50\t0\t1.00\n"
+        with mock.patch.object(nas_monitor, "command_path", return_value="/usr/sbin/zpool"), \
+                mock.patch.object(nas_monitor, "run", return_value=(0, output, "")):
+            pools = nas_monitor.collect_pools_fast()
+        self.assertEqual(len(pools), 1)
+        self.assertEqual(pools[0]["errors"], "")
+
+    def test_enrich_failure_leaves_error_status_unknown(self):
+        pools = [{"name": "tank", "health": "ONLINE", "capacity": 50, "errors": ""}]
+        with mock.patch.object(nas_monitor, "command_path", return_value="/usr/sbin/zpool"), \
+                mock.patch.object(nas_monitor, "run", return_value=(1, "", "zpool status failed")):
+            enriched, _ = nas_monitor.enrich_pools(pools)
+        self.assertEqual(enriched[0]["errors"], "")
+        alerts = self._alerts(enriched[0])
         match = [item for item in alerts if item.get("key") == "zfs:pool:tank:errors"]
         self.assertEqual(len(match), 1)
         self.assertEqual(match[0]["severity"], "warning")

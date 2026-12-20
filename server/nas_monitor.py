@@ -694,7 +694,9 @@ def collect_pools_fast() -> list[dict]:
             "capacity": round(capacity, 1) if capacity is not None else round(safe_percent(alloc, size), 1),
             "fragmentation": round(fragmentation, 0) if fragmentation is not None else None,
             "dedupRatio": dedup,
-            "errors": "No known data errors" if health == "ONLINE" else "",
+            # Do not infer data integrity from the pool health here. Only a
+            # successful `zpool status` errors line may mark the pool clean.
+            "errors": "",
             "status": None,
             "action": None,
             "scan": None,
@@ -854,10 +856,7 @@ def enrich_pools(pools: list[dict]) -> tuple[list[dict], dict[str, dict]]:
         scan, errors, pool_members, status, action = parse_zpool_status(output, pool["name"])
         if scan:
             pool["scan"] = scan
-        if errors:
-            pool["errors"] = errors
-        elif pool.get("health") == "ONLINE":
-            pool["errors"] = "No known data errors"
+        pool["errors"] = errors or ""
         if status:
             pool["status"] = status
         if action:
@@ -1440,10 +1439,12 @@ def parse_self_test_status(status_text: str) -> str | None:
     lowered = text.lower()
     if "without error" in lowered:
         return "最近自检通过"
-    if any(word in lowered for word in ("fail", "error", "abort", "interrupt", "damage", "unknown")):
-        return "最近自检失败"
     if "in progress" in lowered:
         return "自检进行中"
+    if any(word in lowered for word in ("fail", "error", "abort", "interrupt", "damage")):
+        return "最近自检失败"
+    if "unknown" in lowered or lowered == "completed":
+        return "最近自检状态未知"
     return text
 
 
