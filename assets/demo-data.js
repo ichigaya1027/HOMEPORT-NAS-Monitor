@@ -521,7 +521,8 @@
           warnings: 1,
           failed: 0,
           unknown: 0,
-          unavailable: 0
+          unavailable: 0,
+          standby: 0
         },
         mdArrays: [
           {

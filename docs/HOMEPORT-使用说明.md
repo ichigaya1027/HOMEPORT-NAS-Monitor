@@ -138,7 +138,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 - ATA / NVMe 错误日志条数
 - 异常断电次数
 
-SATA 盘查询时使用 `smartctl -n standby,0`：待机盘不会被唤醒，页面复用上一轮 SMART 结果；下一次磁盘活跃后再更新。
+SATA 盘查询时使用 `smartctl -n standby`：待机盘不会被唤醒，页面状态显示“待机”，摘要单独计数并复用上一轮 SMART 结果；下一次磁盘活跃后再更新。
 
 SMART 编号以两位十六进制显示，例如 `05`、`0E`、`B8`、`C5`、`C7`。
 

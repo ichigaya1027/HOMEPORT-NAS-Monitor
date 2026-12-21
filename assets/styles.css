@@ -2477,6 +2477,10 @@ html[data-theme="light"] .capacity-track {
   color: var(--faint);
 }
 
+.disk-smart.is-standby {
+  color: var(--faint);
+}
+
 .disk-chevron {
   display: grid;
   place-items: center;

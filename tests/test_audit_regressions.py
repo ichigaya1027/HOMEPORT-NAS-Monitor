@@ -84,6 +84,38 @@ class StandbyDetectionTests(unittest.TestCase):
         nas_monitor._SMART_TYPE_CACHE.clear()
 
 
+class SmartSummaryStandbyTests(unittest.TestCase):
+    def test_standby_is_counted_separately(self):
+        disks = [
+            {"standby": True, "smartAvailable": False, "health": "UNKNOWN"},
+            {"standby": True, "smartAvailable": True, "health": "PASSED"},
+            {"standby": False, "smartAvailable": False, "health": "UNKNOWN"},
+            {"standby": False, "smartAvailable": True, "health": "PASSED"},
+            {"standby": False, "smartAvailable": True, "health": "WARNING"},
+            {"standby": False, "smartAvailable": True, "health": "FAILED"},
+            {"standby": False, "smartAvailable": True, "health": "UNKNOWN"},
+        ]
+        summary = nas_monitor.summarize_smart(disks)
+        self.assertEqual(summary, {
+            "checked": 4, "passed": 1, "warnings": 1, "failed": 1,
+            "unknown": 1, "unavailable": 1, "standby": 2,
+        })
+
+    def test_standby_does_not_create_unavailable_alert(self):
+        snapshot = {
+            "meta": {"smartReady": True, "freshness": fresh_meta()},
+            "storage": {
+                "pools": [],
+                "disks": [{"id": "sdb", "standby": True, "smartAvailable": False, "health": "UNKNOWN"}],
+            },
+            "system": {},
+            "thermal": {},
+            "power": {},
+        }
+        alerts = nas_monitor.derive_alerts(snapshot)
+        self.assertFalse(any(item.get("key") == "smart:unavailable" for item in alerts))
+
+
 class ZfsDataErrorTests(unittest.TestCase):
     def _alerts(self, pool):
         snapshot = {

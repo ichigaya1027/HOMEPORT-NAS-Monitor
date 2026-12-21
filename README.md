@@ -85,7 +85,7 @@ v1.1.0 起只把真正影响数据安全的关键指标计入“需要关注”�
 - ATA / NVMe 错误日志条数
 - 异常断电次数
 
-SATA 盘查询时使用 `smartctl -n standby,0`：待机盘不会被唤醒，页面复用上一轮 SMART 结果；下一次磁盘活跃后再更新。
+SATA 盘查询时使用 `smartctl -n standby`：待机盘不会被唤醒，页面状态显示“待机”，摘要单独计数并复用上一轮 SMART 结果；下一次磁盘活跃后再更新。
 
 SMART 项目编号统一显示为两位十六进制，例如 `05`、`0E`、`B8`、`C5`、`C7`。这样一块只有历史 CRC、但 05/C5/C6 都为 0 的硬盘会显示“正常”，历史值仍可在硬盘详情里查看。
 
@@ -471,7 +471,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
       "history": [{ "code": "C7", "name": "接口 CRC 错误", "raw": 114 }],
       "sparePercent": null, "wearPercent": null
     }],
-    "smartSummary": { "checked": 10, "passed": 9, "warnings": 1, "failed": 0 },
+    "smartSummary": { "checked": 10, "passed": 9, "warnings": 1, "failed": 0, "unavailable": 0, "standby": 0 },
     "mdArrays": [{ "name": "md0", "level": "raid1", "active": 2, "total": 2, "health": "ONLINE", "members": ["sdg", "sdh"] }],
     "docker": { "available": true, "containers": [{ "name": "plex", "state": "running" }] }
   },

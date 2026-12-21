@@ -426,8 +426,12 @@
     if (number(thermal.max) === null && derivedTemps.length) thermal.max = Math.max.apply(null, derivedTemps);
 
     if (!snapshot.storage.smartSummary) {
-      const summary = { checked: 0, passed: 0, warnings: 0, failed: 0, unknown: 0, unavailable: 0 };
+      const summary = { checked: 0, passed: 0, warnings: 0, failed: 0, unknown: 0, unavailable: 0, standby: 0 };
       snapshot.storage.disks.forEach(function (disk) {
+        if (disk.standby === true) {
+          summary.standby += 1;
+          return;
+        }
         if (disk.smartAvailable === false) summary.unavailable += 1;
         else summary.checked += 1;
         if (disk.health === "PASSED") summary.passed += 1;
@@ -1278,11 +1282,13 @@
     const failed = number(summary.failed, 0) || 0;
     const unknown = number(summary.unknown, 0) || 0;
     const unavailable = number(summary.unavailable, 0) || 0;
+    const standby = number(summary.standby, 0) || 0;
 
     const warming = state.snapshot.meta.smartReady === false;
     const summaryEl = $("#smartSummary");
     if (summaryEl) {
       const parts = [warming && !disks.length ? '<span class="pill pill--ghost">SMART 检测中</span>' : '<span class="pill pill--ghost">' + checked + " 块已检测</span>"];
+      if (standby) parts.push('<span class="pill pill--ghost">' + standby + " 待机</span>");
       if (passed) parts.push('<span class="pill pill--good">' + passed + " 正常</span>");
       if (warnings) parts.push('<span class="pill pill--warning">' + warnings + " 关注</span>");
       if (failed) parts.push('<span class="pill pill--critical">' + failed + " 故障</span>");
@@ -1322,13 +1328,16 @@
 
     const html = disks.length ? disks.map(function (disk) {
       const health = DISK_HEALTH[disk.health] || DISK_HEALTH.UNKNOWN;
-      const smartUnavailable = disk.smartAvailable === false;
+      const isStandby = disk.standby === true;
+      const smartUnavailable = disk.smartAvailable === false && !isStandby;
       const expanded = state.expandedDisks.has(disk.id);
       const detailId = "disk-detail-" + String(disk.id).replace(/[^a-zA-Z0-9_-]/g, "-");
       const temp = number(disk.temperature);
       const typeIcon = disk.type === "NVMe" ? "chip" : "drive";
       const historyCount = Array.isArray(disk.history) ? disk.history.length : 0;
-      const smartTitle = smartUnavailable
+      const smartTitle = isStandby
+        ? "硬盘处于待机，未唤醒；本次未读取 SMART"
+        : smartUnavailable
         ? "SMART 数据不可用"
         : disk.health === "PASSED"
           ? (historyCount ? "关键指标正常，" + historyCount + " 条历史记录见详情" : "关键 SMART 指标正常")
@@ -1345,7 +1354,7 @@
             '<span class="disk-role">' + escapeHtml(disk.role || "—") + "<em>" + escapeHtml(disk.pool || "—") + "</em></span>" +
             '<span class="disk-temp ' + diskTempClass(disk.type, temp, disk.tempSeverity) + '">' + (temp === null ? "—" : Math.round(temp) + "°C") + "</span>" +
             '<span class="disk-hours">' + escapeHtml(formatHours(disk.powerOnHours)) + "</span>" +
-            '<span class="disk-smart ' + (smartUnavailable ? "is-unknown" : health.cls) + '" title="' + escapeHtml(smartTitle) + '">' + (smartUnavailable ? "不可用" : health.label) + "</span>" +
+            '<span class="disk-smart ' + (isStandby ? "is-standby" : smartUnavailable ? "is-unknown" : health.cls) + '" title="' + escapeHtml(smartTitle) + '">' + (isStandby ? "待机" : smartUnavailable ? "不可用" : health.label) + "</span>" +
             '<span class="disk-chevron">' + icon("chevron") + "</span>" +
           "</button>" +
           '<div class="disk-detail" id="' + escapeHtml(detailId) + '" ' + (expanded ? "" : "hidden") + ">" + diskDetailHtml(disk) + "</div>" +
@@ -1368,9 +1377,16 @@
   }
 
   function diskDetailHtml(disk) {
+    const isStandby = disk.standby === true;
     if (disk.smartAvailable === false) {
-      return '<div class="disk-detail-inner"><p class="disk-unavailable">SMART 数据不可用：' + escapeHtml(disk.smartError || "需要 root 权限或 smartctl 未安装。") + "</p></div>";
+      const message = isStandby
+        ? "硬盘处于待机（未唤醒），本次未读取 SMART；下一次采样或磁盘活动后会自动恢复，无需处理。"
+        : "SMART 数据不可用：" + escapeHtml(disk.smartError || "需要 root 权限或 smartctl 未安装。");
+      return '<div class="disk-detail-inner"><p class="disk-unavailable">' + message + "</p></div>";
     }
+    const standbyNote = isStandby
+      ? '<div class="disk-unavailable" style="padding:0 0 10px">硬盘处于待机（未唤醒），以下为上次成功采集的 SMART 数据。</div>'
+      : "";
     const attrs = (Array.isArray(disk.attributes) ? disk.attributes : []).filter(function (attr) {
       return attr.id !== 196 && attr.id !== 199;
     });
@@ -1432,6 +1448,7 @@
 
     return (
       '<div class="disk-detail-inner">' +
+        standbyNote +
         (disk.smartError ? '<div class="disk-unavailable" style="padding:0 0 10px">' + escapeHtml(disk.smartError) + "</div>" : "") +
         '<div class="disk-detail-meta">' +
           meta.map(function (item) { return "<span>" + escapeHtml(item[0]) + ' <strong>' + escapeHtml(item[1]) + "</strong></span>"; }).join("") +

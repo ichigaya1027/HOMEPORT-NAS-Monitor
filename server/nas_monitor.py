@@ -2577,7 +2577,7 @@ def _format_daily_status(snapshot: dict, timestamp: float, active_alerts: dict |
     if disks:
         summary = storage.get("smartSummary") or {}
         smart_parts = []
-        for key, label in (("checked", "已检测"), ("passed", "正常"), ("warnings", "警告"),
+        for key, label in (("checked", "已检测"), ("standby", "待机"), ("passed", "正常"), ("warnings", "警告"),
                            ("failed", "失败"), ("unavailable", "不可用")):
             value = as_int(summary.get(key))
             if value is not None:
@@ -2952,6 +2952,31 @@ class Notifier:
         return _post_wecom_text(self._webhook, content)
 
 
+def summarize_smart(disks: list[dict]) -> dict:
+    summary = {
+        "checked": 0, "passed": 0, "warnings": 0, "failed": 0,
+        "unknown": 0, "unavailable": 0, "standby": 0,
+    }
+    for disk in disks:
+        if disk.get("standby"):
+            summary["standby"] += 1
+            continue
+        if disk.get("smartAvailable") is False:
+            summary["unavailable"] += 1
+            continue
+        summary["checked"] += 1
+        health = disk.get("health")
+        if health == "PASSED":
+            summary["passed"] += 1
+        elif health == "WARNING":
+            summary["warnings"] += 1
+        elif health == "FAILED":
+            summary["failed"] += 1
+        else:
+            summary["unknown"] += 1
+    return summary
+
+
 def build_snapshot(
     fast: dict,
     slow: dict,
@@ -3033,21 +3058,7 @@ def build_snapshot(
         "voltages": [dict(item) for item in (fast.get("voltages") or [])],
     }
 
-    smart_summary = {"checked": 0, "passed": 0, "warnings": 0, "failed": 0, "unknown": 0, "unavailable": 0}
-    for disk in disks:
-        if disk.get("smartAvailable") is False:
-            smart_summary["unavailable"] += 1
-            continue
-        smart_summary["checked"] += 1
-        health = disk.get("health")
-        if health == "PASSED":
-            smart_summary["passed"] += 1
-        elif health == "WARNING":
-            smart_summary["warnings"] += 1
-        elif health == "FAILED":
-            smart_summary["failed"] += 1
-        else:
-            smart_summary["unknown"] += 1
+    smart_summary = summarize_smart(disks)
 
     uptime, boot_time = fast.get("uptime", (0, iso_now()))
     smart_ready = bool(slow.get("disks") is not None and slow.get("completed"))
