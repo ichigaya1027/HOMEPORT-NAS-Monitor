@@ -4,6 +4,8 @@
 
 > 完整使用与部署文档：[Markdown](docs/HOMEPORT-使用说明.md) · [HTML](docs/HOMEPORT-使用说明.html)
 
+> **v1.2.12**：补齐安全审计加固——主服务 HTTP 并发上限 32（超限返回 503）并增加 systemd `TasksMax` / `LimitNOFILE`；企微 Webhook 发送前仅接受官方 HTTPS 端点；Release CI 运行回归测试并锁定 checkout 提交；补充 Docker ACL 权限边界、Basic Auth 必须配 HTTPS 与 Nginx 限流说明。
+
 > **v1.2.11**：新增企业微信机器人告警推送（systemd `LoadCredential` 凭据、每日 08:00 状态、异常持续提醒与恢复通知）；完成 v1.2.10 静态审计 AUD-01–AUD-07 修复（恢复确认、自检结果、快慢数据过期、ZFS 数据错误、待机识别、硬盘详情刷新、Docker 代理超时与并发限制）；修正 SMART 提示块错位、md 阵列命名和 AMD 缺省名称。
 
 > **v1.2.10**：修复 CPU / 内存趋势图网格线比例错误（`grid` 值改为 0–1 比例，网格线回到图表内）；抑制 keep-alive 空闲超时产生的误报 `Request timed out` 日志。
@@ -158,6 +160,8 @@ sudo ethtool -m <iface>
 
 如果安装时检测到 `/var/run/docker.sock`，`install.sh` 会自动创建两个账户、安装 ACL 服务并启动代理；否则 Docker 区块隐藏。需要明确的是：**能访问 Docker socket 仍然等价于 Docker root**，ACL 方案的目的不是把代理变成低权限 Docker 客户端，而是让它不再是 UID 0，减少 Docker 之外的宿主机文件读取和信号权限。
 
+Docker socket 的 ACL 只授予 `homeport-docker` 账户，且 socket 本身没有只读/读写之分。**不要以该账户运行其他进程，也不要把它加入额外用户组或授予其他目录权限**；否则获得该账户执行权的进程同样可以操作 Docker。代理自身只提供容器列表接口并限制并发连接。
+
 如果不需要 Docker 监控，安装时设置 `INSTALL_DOCKER_PROXY=0` 即可完全跳过代理。
 
 > 整机墙上总功耗没有实现，页面只显示 CPU / GPU 等局部功耗。
@@ -204,6 +208,8 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 
 开启后安装脚本会生成 `/etc/systemd/system/nas-monitor.service.d/10-nvme-smart.conf`，只给这个 drop-in 加回 `CAP_SYS_ADMIN`。
 
+此时主 Web 进程会常驻 `CAP_SYS_ADMIN`。如果长期启用，后续版本可考虑把 NVMe SMART 采集拆成单独进程；当前请仅在有 NVMe 的机器上开启，并保持接口只在内网或 Tailscale 中可达。
+
 同时使用：
 
 - `CapabilityBoundingSet` 默认限定为上述三项
@@ -213,7 +219,7 @@ sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 - `ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`
 - `NoNewPrivileges=true`
 - 项目文件 `root:root` 且只读，服务账户没有写权限
-- `MemoryMax=256M`、`SyslogIdentifier=nas-monitor`；`After=zfs-import.target` 避免 ZFS 池尚未导入时先启动
+- `MemoryMax=256M`、`TasksMax=128`、`LimitNOFILE=512`、`SyslogIdentifier=nas-monitor`；`After=zfs-import.target` 避免 ZFS 池尚未导入时先启动
 - ACL 服务使用最小沙箱和 `ProtectSystem=full`，并跟随 `docker.socket` / `docker.service` 重启
 
 ## 快速预览
@@ -318,7 +324,7 @@ http://<NAS-IP>:8090/
 
 ### 3. 从旧版本升级
 
-v1.2.11 新增企业微信机器人告警推送，并完成 v1.2.10 静态审计修复：SMART 读取失败不再误报恢复、自检结果解析、快慢数据过期与健康判定、ZFS 数据错误告警、待机识别、硬盘详情刷新、Docker 代理超时与并发限制；同时修正 SMART 提示块、md 阵列命名和 AMD 缺省名称。v1.2.10 修复 CPU / 内存趋势图网格线比例错误，并抑制 keep-alive 空闲超时的误报日志。v1.2.9 收紧安装权限边界：原地安装要求 root 所有且不可被组/其他用户写入，权限加固只作用于项目文件，服务账户检查辅助组；Docker 代理拒绝非回环监听。v1.2.8 修正 Docker 代理的响应上限、异常分类与连接关闭，并把 `read_int` 改成整型优先。v1.2.7 增加安装账户校验、后台 SMART/ZFS 采集、降级池告警文案、HTTP 超时、前端 stale 数据保留与统一温度等级。v1.2.6 增加冷启动快速快照、SATA 待机盘缓存、Docker 代理短连接、`..` 路径拒绝和 systemd 的 ZFS 顺序/内存限制。v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
+v1.2.12 补齐安全审计加固：主服务 HTTP 并发上限 32（超限返回 503），systemd 增加 `TasksMax=128` / `LimitNOFILE=512`；企微 Webhook 发送前仅接受官方 HTTPS 端点；Release CI 运行回归测试并锁定 checkout 提交；补充 Docker ACL、Basic Auth HTTPS 与 Nginx 限流说明。v1.2.11 新增企业微信机器人告警推送，并完成 v1.2.10 静态审计修复：SMART 读取失败不再误报恢复、自检结果解析、快慢数据过期与健康判定、ZFS 数据错误告警、待机识别、硬盘详情刷新、Docker 代理超时与并发限制；同时修正 SMART 提示块、md 阵列命名和 AMD 缺省名称。v1.2.10 修复 CPU / 内存趋势图网格线比例错误，并抑制 keep-alive 空闲超时的误报日志。v1.2.9 收紧安装权限边界：原地安装要求 root 所有且不可被组/其他用户写入，权限加固只作用于项目文件，服务账户检查辅助组；Docker 代理拒绝非回环监听。v1.2.8 修正 Docker 代理的响应上限、异常分类与连接关闭，并把 `read_int` 改成整型优先。v1.2.7 增加安装账户校验、后台 SMART/ZFS 采集、降级池告警文案、HTTP 超时、前端 stale 数据保留与统一温度等级。v1.2.6 增加冷启动快速快照、SATA 待机盘缓存、Docker 代理短连接、`..` 路径拒绝和 systemd 的 ZFS 顺序/内存限制。v1.2.5 给安装脚本增加 `NAS_MONITOR_DIR` 合法性校验和 Docker socket ACL 显式检查。v1.2.4 默认移除 `/dev/mem`、磁盘写权限和 `CAP_SYS_ADMIN`，并将 `/dev/zfs` 保留为 `rw`（libzfs 初始化需要）。v1.2.2 把 Docker 代理从 root 改为专用账户 `homeport-docker` + socket ACL。升级时**不要只覆盖文件**，重新运行安装脚本：
 
 ```bash
 cd HOMEPORT-NAS-Monitor
@@ -350,6 +356,8 @@ sudo nginx -t && sudo systemctl reload nginx
 
 **不要把 8090 或监控页直接暴露到公网。** 页面展示主机名、IP、硬盘序列号、温度、容量等信息，应该只在内网使用。
 
+启用 Basic Auth 时必须同时使用 HTTPS，否则密码会以明文传输。示例配置内置了按来源 IP 的轻量 `limit_req` 限流。
+
 ## 运行参数
 
 ```bash
@@ -366,6 +374,7 @@ sudo python3 server/nas_monitor.py \
 | `--port` | `8090` | 监听端口 |
 | `--interval` | `5` | 快速指标（CPU / 内存 / 温度 / 网络）刷新秒数 |
 | `--smart-interval` | `30` | SMART / ZFS 数据集 / 服务等慢指标刷新秒数 |
+| `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
 | `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom-webhook`） |
 
 自定义服务列表（`名称:unit` 或 `名称=unit`，逗号分隔）：

@@ -45,14 +45,15 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
-VERSION = "1.2.11"
+VERSION = "1.2.12"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
 DOCKER_MAX_RESPONSE = 8 * 1024 * 1024
+MAX_CLIENTS = 32
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
 NOTIFY_REPEAT_SECONDS = 6 * 60 * 60
 NOTIFY_DAILY_HOUR = 8
@@ -2678,6 +2679,9 @@ def _resolve_wecom_webhook() -> str:
 
 
 def _post_wecom_text(webhook_url: str, content: str) -> bool:
+    if not _valid_wecom_webhook(webhook_url):
+        print("[notify] WeCom webhook rejected: invalid URL", flush=True)
+        return False
     payload = json.dumps(
         {"msgtype": "text", "text": {"content": content}},
         ensure_ascii=False,
@@ -2703,6 +2707,23 @@ def _post_wecom_text(webhook_url: str, content: str) -> bool:
         print("[notify] WeCom rejected message, errcode:", errcode, flush=True)
         return False
     return True
+
+
+def _valid_wecom_webhook(webhook_url: str) -> bool:
+    """Accept only the official WeCom robot endpoint, including its key."""
+    try:
+        parsed = urlparse(webhook_url or "")
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or parsed.hostname != "qyapi.weixin.qq.com":
+        return False
+    if port not in (None, 443) or parsed.username or parsed.password:
+        return False
+    if parsed.path != "/cgi-bin/webhook/send" or parsed.fragment:
+        return False
+    key = parse_qs(parsed.query).get("key", [""])[0]
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", key))
 
 
 class Notifier:
@@ -3451,9 +3472,34 @@ class MonitorHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address, handler, collector: Collector):
+    def __init__(self, address, handler, collector: Collector, max_clients: int = MAX_CLIENTS):
         self.collector = collector
+        self._client_slots = threading.BoundedSemaphore(max(1, int(max_clients)))
         super().__init__(address, handler)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._client_slots.acquire(blocking=False):
+            try:
+                request.settimeout(2.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._client_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._client_slots.release()
 
 
 # ---------------------------------------------------------------------------
@@ -3467,6 +3513,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8090, help="listen port (default: 8090)")
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="fast sampling interval in seconds")
     parser.add_argument("--smart-interval", type=int, default=DEFAULT_SMART_INTERVAL, help="SMART/ZFS detail refresh interval in seconds")
+    parser.add_argument("--max-clients", type=int, default=MAX_CLIENTS, help="maximum concurrent HTTP clients")
     parser.add_argument("--test-notify", action="store_true", help="send a WeCom test message and exit")
     args = parser.parse_args()
 
@@ -3486,7 +3533,7 @@ def main() -> None:
 
     collector = Collector(interval=args.interval, smart_interval=args.smart_interval)
     collector.start()
-    server = MonitorHTTPServer((args.host, args.port), MonitorHandler, collector)
+    server = MonitorHTTPServer((args.host, args.port), MonitorHandler, collector, args.max_clients)
 
     def shutdown(_signum=None, _frame=None):
         threading.Thread(target=server.shutdown, name="homeport-shutdown", daemon=True).start()

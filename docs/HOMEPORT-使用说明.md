@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
-| 适用版本 | v1.2.11 |
-| 更新日期 | 2026-12-20 |
+| 适用版本 | v1.2.12 |
+| 更新日期 | 2026-12-21 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
 | 访问方式 | 内网 Web、Tailscale 内网访问 |
@@ -225,7 +225,7 @@ Webhook（不显示输入内容，可留空跳过）。
 方式二：使用离线发布包
 
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.11.zip
+unzip HOMEPORT-NAS-Monitor-v1.2.12.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 ```
@@ -276,7 +276,7 @@ cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 ```
 
-不要只覆盖文件：v1.2.11 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
+不要只覆盖文件：v1.2.12 的 systemd 并发/文件句柄限制、账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
 
 ---
 
@@ -363,6 +363,8 @@ sudo systemctl restart homeport-docker-acl
 
 **安全边界说明**：能访问 Docker socket 仍等价于 Docker root。非 root 代理解决的是“代理进程不是 UID 0”，减少 Docker 之外的文件读取和信号权限；它不能阻止代理被利用后通过 Docker API 挂载宿主机。最彻底的做法是不启用 Docker 监控（`INSTALL_DOCKER_PROXY=0`）。
 
+socket 的 ACL 不区分只读与读写，只应授权给 `homeport-docker`。**不要再用这个账户运行其他进程，也不要给它增加用户组或目录权限**；代理只提供容器列表接口，并限制并发连接。
+
 不需要 Docker 监控时：
 
 ```bash
@@ -441,6 +443,7 @@ sudo python3 server/nas_monitor.py \
 | `--port` | `8090` | 监听端口 |
 | `--interval` | `5` | CPU/内存/温度/网络刷新秒数 |
 | `--smart-interval` | `30` | SMART/ZFS 详情/服务刷新秒数 |
+| `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
 
 ## 9.3 企业微信机器人推送
 
@@ -581,7 +584,7 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 
 `meta.freshness.level` 取值为 `ok` / `warming` / `degraded` / `stale`。`degraded` 表示 CPU/内存仍实时，但 SMART/ZFS 数据已过期。
 
-API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。
+API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。Basic Auth 的密码以明文 HTTP 传输，**启用 Basic Auth 时需要同时使用 HTTPS**；高延迟或手机网络下，建议在 Nginx 加上 `limit_req` 限流。
 
 ## 11.2 安全建议
 
@@ -638,9 +641,10 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 | v1.2.9 | 2026-12-11 | 原地安装要求目录由 root 管理且不可被组/其他用户写入；权限加固只作用于 HOMEPORT 管理文件；服务账户辅助组白名单；Docker 代理拒绝非回环监听 |
 | v1.2.10 | 2026-12-14 | 修复 CPU / 内存趋势图网格线比例错误；抑制 keep-alive 空闲超时的误报日志 |
 | v1.2.11 | 2026-12-20 | 新增企业微信机器人告警推送（systemd 凭据、每日 08:00 状态、异常持续提醒与恢复通知）；完成静态审计 AUD-01–AUD-07 修复（恢复确认、自检解析、数据过期与健康检查、ZFS 数据错误、待机识别、硬盘详情刷新、Docker 代理超时与并发限制）；修正 SMART 提示块错位、md 阵列命名和 AMD 缺省名称 |
+| v1.2.12 | 2026-12-21 | 主服务 HTTP 并发上限 32（超限返回 503），systemd 增加 `TasksMax=128` / `LimitNOFILE=512`；企微 Webhook 发送前仅接受官方 HTTPS 端点；Release CI 运行回归测试并锁定 checkout 提交；补充 Docker ACL、Basic Auth HTTPS 与 Nginx 限流说明 |
 
 > v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。
 
 ---
 
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.11</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.12</div>

@@ -222,8 +222,8 @@ body {
     <h2>使用与部署说明</h2>
     <p class="cover-lead">温度 · ZFS · SMART · 供电 · 阵列 · 网络 · Docker</p>
     <div class="cover-meta">
-      <div><span>版本</span><strong>v1.2.11</strong></div>
-      <div><span>日期</span><strong>2026-12-14</strong></div>
+      <div><span>版本</span><strong>v1.2.12</strong></div>
+      <div><span>日期</span><strong>2026-12-21</strong></div>
       <div><span>适用</span><strong>Debian 12 / 13</strong></div>
     </div>
     <div class="cover-note">内部部署文档 · 只读监控 · 最小权限</div>
@@ -313,11 +313,11 @@ body {
 </tr>
 <tr>
 <td>适用版本</td>
-<td>v1.2.11</td>
+<td>v1.2.12</td>
 </tr>
 <tr>
 <td>更新日期</td>
-<td>2026-12-14</td>
+<td>2026-12-21</td>
 </tr>
 <tr>
 <td>适用系统</td>
@@ -670,7 +670,7 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 </code></pre>
 <p>方式二：使用离线发布包</p>
-<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.11.zip
+<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.12.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 </code></pre>
@@ -707,7 +707,7 @@ curl --noproxy "*" -s http://127.0.0.1:8090/api/health
 <pre><code class="language-bash">cd HOMEPORT-NAS-Monitor
 sudo ./install.sh
 </code></pre>
-<p>不要只覆盖文件：v1.2.11 的 systemd 账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
+<p>不要只覆盖文件：v1.2.12 的 systemd 并发/文件句柄限制、账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
 <hr />
 <h1 id="7">7. 账户与权限</h1>
 <h2 id="71">7.1 专用账户</h2>
@@ -785,6 +785,7 @@ DeviceAllow=/dev/zfs rw
 <pre><code class="language-bash">sudo systemctl restart homeport-docker-acl
 </code></pre>
 <p><strong>安全边界说明</strong>：能访问 Docker socket 仍等价于 Docker root。非 root 代理解决的是“代理进程不是 UID 0”，减少 Docker 之外的文件读取和信号权限；它不能阻止代理被利用后通过 Docker API 挂载宿主机。最彻底的做法是不启用 Docker 监控（<code>INSTALL_DOCKER_PROXY=0</code>）。</p>
+<p>socket 的 ACL 不区分只读与读写，只应授权给 <code>homeport-docker</code>。<strong>不要再用这个账户运行其他进程，也不要给它增加用户组或目录权限</strong>；代理只提供容器列表接口，并限制并发连接。</p>
 <p>不需要 Docker 监控时：</p>
 <pre><code class="language-bash">sudo env INSTALL_DOCKER_PROXY=0 ./install.sh
 # 或
@@ -894,6 +895,11 @@ getfacl -p /run/docker.sock
 <td><code>30</code></td>
 <td>SMART/ZFS 详情/服务刷新秒数</td>
 </tr>
+<tr>
+<td><code>--max-clients</code></td>
+<td><code>32</code></td>
+<td>最大并发 HTTP 连接数，超限返回 503</td>
+</tr>
 </tbody>
 </table>
 <h2 id="93-wecom">9.3 企业微信机器人推送</h2>
@@ -1001,7 +1007,7 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <li><code>GET /api/health</code>：采集器健康状态</li>
 </ul>
 <p><code>meta.freshness.level</code> 取值为 <code>ok</code> / <code>warming</code> / <code>degraded</code> / <code>stale</code>。快数据过期或预热时 <code>/api/health</code> 返回 503；慢数据过期时返回 200 + <code>degraded</code>，表示 CPU/内存仍实时，但 SMART/ZFS 数据已过期。</p>
-<p>API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。</p>
+<p>API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火墙、Nginx Basic Auth 或 Tailscale ACL。Basic Auth 的密码以明文 HTTP 传输，<strong>启用 Basic Auth 时需要同时使用 HTTPS</strong>；高延迟或手机网络下，建议在 Nginx 加上 <code>limit_req</code> 限流。</p>
 <h2 id="112">11.2 安全建议</h2>
 <ul>
 <li>仅内网或 Tailscale 访问</li>
@@ -1118,11 +1124,16 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <td>2026-12-20</td>
 <td>新增企业微信机器人告警推送（systemd 凭据、每日 08:00 状态、异常持续提醒与恢复通知）；完成静态审计 AUD-01–AUD-07 修复（恢复确认、自检解析、数据过期与健康检查、ZFS 数据错误、待机识别、硬盘详情刷新、Docker 代理超时与并发限制）；修正 SMART 提示块错位、md 阵列命名和 AMD 缺省名称</td>
 </tr>
+<tr>
+<td>v1.2.12</td>
+<td>2026-12-21</td>
+<td>主服务 HTTP 并发上限 32（超限返回 503），systemd 增加 <code>TasksMax=128</code> / <code>LimitNOFILE=512</code>；企微 Webhook 发送前仅接受官方 HTTPS 端点；Release CI 运行回归测试并锁定 checkout 提交；补充 Docker ACL、Basic Auth HTTPS 与 Nginx 限流说明</td>
+</tr>
 </tbody>
 </table>
 <p>v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。</p>
 <hr />
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.11</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.12</div>
 </main>
 </body>
 </html>

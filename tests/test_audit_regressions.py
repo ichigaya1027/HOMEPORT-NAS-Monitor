@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Regression tests for the v1.2.11 static audit findings."""
+"""Regression tests for static audit findings from v1.2.10 onward."""
 
 from __future__ import annotations
 
 import sys
+import socket
 import tempfile
 import threading
 import time
@@ -268,6 +269,55 @@ class DockerProxyLimitTests(unittest.TestCase):
         try:
             self.assertIsNotNone(server._client_slots)
         finally:
+            server.server_close()
+
+
+class WebhookValidationTests(unittest.TestCase):
+    def test_only_official_endpoint_is_accepted(self):
+        valid = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123"
+        self.assertTrue(nas_monitor._valid_wecom_webhook(valid))
+        invalid = [
+            "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123",
+            "https://evil.example/cgi-bin/webhook/send?key=test-key_123",
+            "https://qyapi.weixin.qq.com@evil.example/cgi-bin/webhook/send?key=test-key_123",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/other?key=test-key_123",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=",
+            "https://qyapi.weixin.qq.com:8443/cgi-bin/webhook/send?key=test-key_123",
+            "https://qyapi.weixin.qq.com:notaport/cgi-bin/webhook/send?key=test-key_123",
+        ]
+        for url in invalid:
+            self.assertFalse(nas_monitor._valid_wecom_webhook(url), url)
+
+    def test_invalid_url_is_rejected_before_network_call(self):
+        with mock.patch.object(nas_monitor.urllib.request, "urlopen") as urlopen:
+            ok = nas_monitor._post_wecom_text(
+                "http://evil.example/cgi-bin/webhook/send?key=test-key_123", "test"
+            )
+        self.assertFalse(ok)
+        urlopen.assert_not_called()
+
+
+class MonitorConcurrencyTests(unittest.TestCase):
+    class FakeCollector:
+        def get_snapshot(self, timeout=0.1):
+            return None
+
+    def test_monitor_server_rejects_connections_over_limit(self):
+        self.assertEqual(nas_monitor.MAX_CLIENTS, 32)
+        server = nas_monitor.MonitorHTTPServer(
+            ("127.0.0.1", 0), nas_monitor.MonitorHandler,
+            self.FakeCollector(), max_clients=1,
+        )
+        left, right = socket.socketpair()
+        try:
+            self.assertTrue(server._client_slots.acquire(blocking=False))
+            server.process_request(left, ("127.0.0.1", 0))
+            right.settimeout(2)
+            self.assertIn(b"503 Service Unavailable", right.recv(4096))
+        finally:
+            server._client_slots.release()
+            left.close()
+            right.close()
             server.server_close()
 
 

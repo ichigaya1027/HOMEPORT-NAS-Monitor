@@ -18,6 +18,8 @@ LoadCredential=wecom-webhook:/etc/nas-monitor/wecom-webhook
 StateDirectory=nas-monitor
 StateDirectoryMode=0750
 MemoryMax=256M
+TasksMax=128
+LimitNOFILE=512
 SyslogIdentifier=nas-monitor
 UMask=0077
 
