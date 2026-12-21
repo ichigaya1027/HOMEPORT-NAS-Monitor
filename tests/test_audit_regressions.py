@@ -401,6 +401,17 @@ class MonitorConcurrencyTests(unittest.TestCase):
             server.server_close()
 
 
+class InstallScriptWecomHardeningTests(unittest.TestCase):
+    def test_wecom_directory_permissions_and_exit_cleanup(self):
+        text = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("secure_wecom_dir()", text)
+        self.assertIn('chown root:root "${WECOM_DIR}"', text)
+        self.assertIn('chmod 700 "${WECOM_DIR}"', text)
+        self.assertIn("trap 'rm -f \"${tmp:-}\"' EXIT", text)
+        self.assertNotIn("trap 'rm -f \"${tmp:-}\"' RETURN", text)
+        self.assertEqual(text.count('install -d -m 700 "${WECOM_DIR}"'), 1)
+
+
 class ApiFreshnessTests(unittest.TestCase):
     def test_stale_snapshot_is_not_reported_as_healthy(self):
         now = time.time()

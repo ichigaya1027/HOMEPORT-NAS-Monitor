@@ -406,7 +406,7 @@ sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
 ```
 
 地址文件只放一行 Webhook URL，建议 `chmod 600`。安装脚本会把它写入
-`/etc/nas-monitor/wecom-webhook`（`600 root:root`，**只放 URL，不写变量名和等号**），
+`/etc/nas-monitor/wecom-webhook`（目录 `700 root:root`、文件 `600 root:root`，**只放 URL，不写变量名和等号**），
 由 systemd 的 `LoadCredential=` 交给服务；内容不进入进程环境变量，也不会被放进
 systemd 日志。已有配置在升级时保留，不写入项目目录或 API；旧格式的
 `/etc/nas-monitor/wecom.env` 会在重装时尝试迁移并清理。

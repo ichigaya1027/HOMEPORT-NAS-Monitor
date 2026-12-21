@@ -462,7 +462,7 @@ sudo python3 server/nas_monitor.py \
 sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
 ```
 
-地址最终保存在 `/etc/nas-monitor/wecom-webhook`（权限 `600 root:root`），
+地址最终保存在 `/etc/nas-monitor/wecom-webhook`（目录 `700 root:root`、文件 `600 root:root`），
 文件中**只放一行 Webhook URL，不写 `HOMEPORT_WECOM_WEBHOOK=` 这样的变量名**。
 systemd 用 `LoadCredential=` 把文件内容交给服务，不会进入进程环境变量，也不会被
 写进 systemd 日志；升级会保留已有配置，不会进入项目目录、前端或 API。旧格式的

@@ -74,6 +74,12 @@ validate_groups() {
 
 # 企微 Webhook 地址属于凭据：用纯 URL 文件交给 systemd LoadCredential，
 # 不从命令行参数传、不回显，也不让 systemd 把文件内容写进日志。
+secure_wecom_dir() {
+  install -d -m 700 "${WECOM_DIR}"
+  chown root:root "${WECOM_DIR}"
+  chmod 700 "${WECOM_DIR}"
+}
+
 setup_wecom() {
   local url=""
   local tmp=""
@@ -91,8 +97,9 @@ setup_wecom() {
     if [[ -L "${WECOM_DIR}" || -L "${WECOM_CREDENTIAL_FILE}" ]]; then
       die "企微凭据路径不能是符号链接：${WECOM_DIR}"
     fi
-    install -d -m 700 "${WECOM_DIR}"
+    secure_wecom_dir
     chmod 600 "${WECOM_CREDENTIAL_FILE}"
+    chown root:root "${WECOM_CREDENTIAL_FILE}"
     existing="$(head -n 1 -- "${WECOM_CREDENTIAL_FILE}" | tr -d '[:space:]')"
     if [[ -n "${existing}" ]]; then
       echo "==> 检测到现有企微推送配置，保留 ${WECOM_CREDENTIAL_FILE}"
@@ -130,11 +137,12 @@ setup_wecom() {
     if [[ -L "${WECOM_DIR}" || -L "${WECOM_CREDENTIAL_FILE}" ]]; then
       die "企微凭据路径不能是符号链接：${WECOM_DIR}"
     fi
-    install -d -m 700 "${WECOM_DIR}"
+    secure_wecom_dir
     if [[ ! -f "${WECOM_CREDENTIAL_FILE}" ]]; then
       install -m 600 /dev/null "${WECOM_CREDENTIAL_FILE}"
     else
       chmod 600 "${WECOM_CREDENTIAL_FILE}"
+      chown root:root "${WECOM_CREDENTIAL_FILE}"
     fi
     echo "==> 未配置企微推送（保留空凭据文件 ${WECOM_CREDENTIAL_FILE}）"
     if [[ -f "${WECOM_LEGACY_ENV_FILE}" ]]; then
@@ -149,14 +157,14 @@ setup_wecom() {
   if [[ -L "${WECOM_DIR}" || -L "${WECOM_CREDENTIAL_FILE}" ]]; then
     die "企微凭据路径不能是符号链接：${WECOM_DIR}"
   fi
-  install -d -m 700 "${WECOM_DIR}"
+  secure_wecom_dir
   tmp="$(mktemp "${WECOM_DIR}/.wecom-webhook.XXXXXX")"
-  trap 'rm -f "${tmp:-}"' RETURN
+  trap 'rm -f "${tmp:-}"' EXIT
   printf '%s\n' "${url}" > "${tmp}"
   chmod 600 "${tmp}"
   mv -f "${tmp}" "${WECOM_CREDENTIAL_FILE}"
   tmp=""
-  trap - RETURN
+  trap - EXIT
   if [[ -f "${WECOM_LEGACY_ENV_FILE}" ]]; then
     rm -f "${WECOM_LEGACY_ENV_FILE}"
     echo "==> 已清理旧格式配置 ${WECOM_LEGACY_ENV_FILE}"
