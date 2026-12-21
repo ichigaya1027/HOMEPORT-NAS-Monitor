@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import sys
+import http.server
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -284,17 +285,64 @@ class WebhookValidationTests(unittest.TestCase):
             "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=",
             "https://qyapi.weixin.qq.com:8443/cgi-bin/webhook/send?key=test-key_123",
             "https://qyapi.weixin.qq.com:notaport/cgi-bin/webhook/send?key=test-key_123",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123&extra=1",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123&key=test-key_123",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test%2Dkey_123",
         ]
         for url in invalid:
             self.assertFalse(nas_monitor._valid_wecom_webhook(url), url)
 
     def test_invalid_url_is_rejected_before_network_call(self):
-        with mock.patch.object(nas_monitor.urllib.request, "urlopen") as urlopen:
+        with mock.patch.object(nas_monitor._WECOM_OPENER, "open") as opener:
             ok = nas_monitor._post_wecom_text(
                 "http://evil.example/cgi-bin/webhook/send?key=test-key_123", "test"
             )
         self.assertFalse(ok)
-        urlopen.assert_not_called()
+        opener.assert_not_called()
+
+    def test_http_redirects_are_not_followed(self):
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            hits = []
+
+            def do_POST(self):
+                type(self).hits.append(self.path)
+                if self.path.startswith("/redirect/"):
+                    self.send_response(int(self.path.rsplit("/", 1)[1]))
+                    self.send_header(
+                        "Location",
+                        "http://127.0.0.1:%d/target" % self.server.server_port,
+                    )
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, fmt, *args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for code in (301, 302, 303, 307, 308):
+                RedirectHandler.hits = []
+                request = urllib.request.Request(
+                    "http://127.0.0.1:%d/redirect/%d" % (server.server_port, code),
+                    data=b'{"msgtype":"text"}',
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    nas_monitor._WECOM_OPENER.open(request, timeout=3)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(RedirectHandler.hits, ["/redirect/%d" % code])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 class MonitorConcurrencyTests(unittest.TestCase):

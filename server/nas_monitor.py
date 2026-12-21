@@ -45,7 +45,7 @@ from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
@@ -2693,7 +2693,7 @@ def _post_wecom_text(webhook_url: str, content: str) -> bool:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with _WECOM_OPENER.open(request, timeout=8) as response:
             raw = response.read(4096)
         data = json.loads(raw.decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
@@ -2709,6 +2709,16 @@ def _post_wecom_text(webhook_url: str, content: str) -> bool:
     return True
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects from the fixed WeCom endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_WECOM_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _valid_wecom_webhook(webhook_url: str) -> bool:
     """Accept only the official WeCom robot endpoint, including its key."""
     try:
@@ -2722,8 +2732,7 @@ def _valid_wecom_webhook(webhook_url: str) -> bool:
         return False
     if parsed.path != "/cgi-bin/webhook/send" or parsed.fragment:
         return False
-    key = parse_qs(parsed.query).get("key", [""])[0]
-    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", key))
+    return bool(re.fullmatch(r"key=[A-Za-z0-9_-]+", parsed.query))
 
 
 class Notifier:
