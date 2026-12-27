@@ -20,6 +20,8 @@
     nvmeTemp: 46,
     rx: 2.42e6,
     tx: 8.4e5,
+    zfsRead: 1.35e7,
+    zfsWrite: 3.8e6,
     gpuUsage: 18,
     load1: 1.82
   };
@@ -353,6 +355,8 @@
     state.arc = round(walk(state.arc, 0.18, 97.3, 98.3), 1);
     state.rx = round(walk(state.rx, 5.4e5, 2.4e5, 4.7e6), 0);
     state.tx = round(walk(state.tx, 2.4e5, 8e4, 1.8e6), 0);
+    state.zfsRead = round(walk(state.zfsRead, 3.2e6, 2e5, 4.8e7), 0);
+    state.zfsWrite = round(walk(state.zfsWrite, 1.4e6, 1e5, 1.8e7), 0);
     state.gpuUsage = round(walk(state.gpuUsage, 8, 7, 34), 0);
     state.load1 = round(clamp(state.cpu / 13.1 + (Math.random() - 0.5) * 0.2, 0.6, 4.2), 2);
 
@@ -491,6 +495,8 @@
             capacity: round(poolCapacity, 1),
             fragmentation: 12,
             dedupRatio: 1.0,
+            readBps: state.zfsRead,
+            writeBps: state.zfsWrite,
             errors: "No known data errors",
             scan: {
               type: "scrub",

@@ -395,6 +395,8 @@
     snapshot.storage.pools.forEach(function (pool) {
       pool.datasets = Array.isArray(pool.datasets) ? pool.datasets : [];
       pool.scan = pool.scan || null;
+      pool.readBps = number(pool.readBps);
+      pool.writeBps = number(pool.writeBps);
     });
     snapshot.thermal = snapshot.thermal || {};
     snapshot.thermal.sensors = Array.isArray(snapshot.thermal.sensors) ? snapshot.thermal.sensors : [];
@@ -1061,6 +1063,8 @@
       setText("poolSize", "—");
       setText("poolFrag", "—");
       setText("poolDedup", "—");
+      setText("poolReadBps", "—");
+      setText("poolWriteBps", "—");
       setText("scrubStatus", "—");
       const errors = $("#poolErrors");
       if (errors) errors.innerHTML = icon("info") + "<span>采集器未返回 ZFS 存储池信息。</span>";
@@ -1090,6 +1094,8 @@
       setText("poolSize", formatBytes(pool.sizeBytes));
       setText("poolFrag", number(pool.fragmentation) === null ? "—" : formatPercent(pool.fragmentation, 0) + "%");
       setText("poolDedup", number(pool.dedupRatio) === null ? "—" : number(pool.dedupRatio).toFixed(2) + "x");
+      setText("poolReadBps", formatRate(pool.readBps));
+      setText("poolWriteBps", formatRate(pool.writeBps));
       setText("scrubStatus", scrubText(pool.scan));
 
       const scanErrors = pool.scan && number(pool.scan.errors) ? number(pool.scan.errors) : 0;

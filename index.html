@@ -350,7 +350,7 @@
               <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-database"></use></svg></span>
               <div>
                 <h2 id="zfsTitle">ZFS 存储池</h2>
-                <p>容量 · 健康 · ARC 缓存</p>
+                <p>容量 · 健康 · I/O · ARC 缓存</p>
               </div>
             </div>
             <div class="pool-tabs" id="poolTabs" role="tablist" aria-label="存储池"></div>
@@ -383,6 +383,8 @@
               <div class="pool-meta">
                 <div><span>碎片率</span><strong id="poolFrag">—</strong></div>
                 <div><span>去重比</span><strong id="poolDedup">—</strong></div>
+                <div><span>读取速度</span><strong id="poolReadBps">—</strong></div>
+                <div><span>写入速度</span><strong id="poolWriteBps">—</strong></div>
                 <div class="pool-meta-wide"><span>最近校验</span><strong id="scrubStatus">—</strong></div>
               </div>
               <p class="inline-note" id="poolErrors"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>—</span></p>

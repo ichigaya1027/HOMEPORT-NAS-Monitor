@@ -171,6 +171,146 @@ class ZfsDataErrorTests(unittest.TestCase):
         self.assertEqual(match[0]["severity"], "warning")
 
 
+class PoolIoTrackerTests(unittest.TestCase):
+    def _write_iostats(self, pool_dir, read_bytes, write_bytes, direct_read=0, direct_write=0):
+        (pool_dir / "iostats").write_text(
+            "67 1 0x01 26 7072 0 0\n"
+            "name type data\n"
+            f"arc_read_bytes 4 {read_bytes}\n"
+            f"arc_write_bytes 4 {write_bytes}\n"
+            f"direct_read_bytes 4 {direct_read}\n"
+            f"direct_write_bytes 4 {direct_write}\n",
+            encoding="utf-8",
+        )
+
+    def _write_objset(self, pool_dir, name, read_bytes, write_bytes):
+        (pool_dir / name).write_text(
+            "103 1 0x01 28 7872 0 0\n"
+            "name type data\n"
+            f"dataset_name 7 {pool_dir.name}\n"
+            f"nread 4 {read_bytes}\n"
+            f"nwritten 4 {write_bytes}\n",
+            encoding="utf-8",
+        )
+
+    def test_iostats_rates_include_arc_and_direct_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool_dir = Path(directory) / "tank"
+            pool_dir.mkdir()
+            self._write_iostats(pool_dir, 1000, 2000, direct_read=100, direct_write=300)
+            tracker = nas_monitor.PoolIoTracker(directory)
+
+            first = tracker.sample(["tank"], now=1000.0)
+            self.assertEqual(first["tank"], {"readBps": None, "writeBps": None})
+
+            self._write_iostats(pool_dir, 1200, 2400, direct_read=200, direct_write=500)
+            second = tracker.sample(["tank"], now=1002.0)
+            self.assertEqual(second["tank"], {"readBps": 150, "writeBps": 300})
+
+    def test_older_zfs_falls_back_to_summing_objset_kstats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool_dir = Path(directory) / "tank"
+            pool_dir.mkdir()
+            self._write_objset(pool_dir, "objset-0x1", 100, 300)
+            self._write_objset(pool_dir, "objset-0x2", 200, 50)
+            tracker = nas_monitor.PoolIoTracker(directory)
+
+            tracker.sample(["tank"], now=1000.0)
+            self._write_objset(pool_dir, "objset-0x1", 400, 500)
+            second = tracker.sample(["tank"], now=1005.0)
+
+            self.assertEqual(second["tank"], {"readBps": 60, "writeBps": 40})
+
+    def test_counter_reset_discards_only_the_reset_direction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool_dir = Path(directory) / "tank"
+            pool_dir.mkdir()
+            self._write_iostats(pool_dir, 1000, 1000)
+            tracker = nas_monitor.PoolIoTracker(directory)
+
+            tracker.sample(["tank"], now=1000.0)
+            self._write_iostats(pool_dir, 500, 2000)
+            reset = tracker.sample(["tank"], now=1005.0)
+            self.assertEqual(reset["tank"], {"readBps": None, "writeBps": 200})
+
+            self._write_iostats(pool_dir, 700, 2500)
+            recovered = tracker.sample(["tank"], now=1010.0)
+            self.assertEqual(recovered["tank"], {"readBps": 40, "writeBps": 100})
+
+    def test_missing_sources_return_unknown_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = nas_monitor.PoolIoTracker(directory)
+            result = tracker.sample(["tank"], now=1000.0)
+            self.assertEqual(result, {"tank": {"readBps": None, "writeBps": None}})
+            self.assertIsNone(nas_monitor.parse_pool_iostats("arc_read_bytes 4 1\narc_write_bytes 4 2\n"))
+
+
+class PoolMergeTests(unittest.TestCase):
+    def test_fast_values_override_cached_pool_details(self):
+        fast_pools = [{
+            "name": "tank",
+            "health": "ONLINE",
+            "capacity": 42,
+            "readBps": 123,
+            "writeBps": 456,
+            "errors": "",
+            "datasets": [],
+        }]
+        slow_pools = [{
+            "name": "tank",
+            "health": "DEGRADED",
+            "capacity": 40,
+            "readBps": 1,
+            "writeBps": 2,
+            "errors": "No known data errors",
+            "scan": {"type": "scrub", "state": "FINISHED"},
+            "datasets": [{"name": "tank/photos"}],
+        }]
+        merged = nas_monitor.merge_pools(fast_pools, slow_pools)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["health"], "ONLINE")
+        self.assertEqual(merged[0]["capacity"], 42)
+        self.assertEqual(merged[0]["readBps"], 123)
+        self.assertEqual(merged[0]["writeBps"], 456)
+        self.assertEqual(merged[0]["errors"], "No known data errors")
+        self.assertEqual(merged[0]["datasets"], [{"name": "tank/photos"}])
+
+    def test_empty_fast_result_keeps_cached_pools(self):
+        slow_pools = [{"name": "tank", "errors": "No known data errors"}]
+        merged = nas_monitor.merge_pools([], slow_pools)
+        self.assertEqual(merged, slow_pools)
+        self.assertIsNot(merged[0], slow_pools[0])
+
+
+class CollectorPoolMergeTests(unittest.TestCase):
+    def test_merge_slow_overlays_latest_fast_pool_io(self):
+        fast = {
+            "system": {"cpu": {}, "gpu": None, "network": {}, "memory": {}},
+            "pools": [{
+                "name": "tank",
+                "readBps": 5,
+                "writeBps": 6,
+                "errors": "",
+                "datasets": [],
+            }],
+        }
+        slow = {
+            "system": {},
+            "pools": [{
+                "name": "tank",
+                "readBps": 1,
+                "writeBps": 2,
+                "errors": "No known data errors",
+                "datasets": [{"name": "tank"}],
+            }],
+        }
+        merged = nas_monitor.Collector._merge_slow(slow, fast)
+        self.assertEqual(merged["pools"][0]["readBps"], 5)
+        self.assertEqual(merged["pools"][0]["writeBps"], 6)
+        self.assertEqual(merged["pools"][0]["errors"], "No known data errors")
+        self.assertEqual(merged["pools"][0]["datasets"], [{"name": "tank"}])
+
+
 class FreshnessTests(unittest.TestCase):
     NOW = 2_000_000_000.0
 

@@ -60,6 +60,13 @@ NOTIFY_DAILY_HOUR = 8
 NOTIFY_RETRY_SECONDS = 60
 NOTIFY_TEXT_LIMIT = 1900
 NOTIFY_SEVERITIES = ("warning", "critical")
+POOL_IO_KSTAT_ROOT = Path("/proc/spl/kstat/zfs")
+POOL_IO_IOSTAT_FIELDS = (
+    "arc_read_bytes",
+    "arc_write_bytes",
+    "direct_read_bytes",
+    "direct_write_bytes",
+)
 
 DEFAULT_SERVICES = [
     ("SMB", "smbd"),
@@ -702,8 +709,130 @@ def collect_pools_fast() -> list[dict]:
             "action": None,
             "scan": None,
             "datasets": [],
+            "readBps": None,
+            "writeBps": None,
         })
     return pools
+
+
+def parse_pool_iostats(text: str) -> dict[str, int] | None:
+    """Return pool-wide read/write bytes from the OpenZFS iostats kstat."""
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] not in POOL_IO_IOSTAT_FIELDS:
+            continue
+        value = as_int(parts[2])
+        if value is not None:
+            values[parts[0]] = value
+    if len(values) != len(POOL_IO_IOSTAT_FIELDS):
+        return None
+    return {
+        "readBytes": values["arc_read_bytes"] + values["direct_read_bytes"],
+        "writeBytes": values["arc_write_bytes"] + values["direct_write_bytes"],
+    }
+
+
+def parse_objset_iostats(text: str) -> tuple[int | None, int | None] | None:
+    """Read cumulative bytes from one per-dataset objset kstat."""
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] not in ("nread", "nwritten"):
+            continue
+        value = as_int(parts[2])
+        if value is not None:
+            values[parts[0]] = value
+    if not values:
+        return None
+    return values.get("nread"), values.get("nwritten")
+
+
+def collect_pool_io_counters(pool_name: str, root: str | Path = POOL_IO_KSTAT_ROOT) -> dict[str, int] | None:
+    """Return cumulative pool I/O; fall back to summing dataset objsets on older ZFS."""
+    pool_dir = Path(root) / str(pool_name)
+    counters = parse_pool_iostats(read_text(pool_dir / "iostats"))
+    if counters:
+        return counters
+    try:
+        paths = sorted(pool_dir.glob("objset-*"))
+    except OSError:
+        paths = []
+    read_bytes = 0
+    write_bytes = 0
+    found_read = False
+    found_write = False
+    for path in paths:
+        parsed = parse_objset_iostats(read_text(path))
+        if parsed is None:
+            continue
+        read, write = parsed
+        if read is not None:
+            read_bytes += read
+            found_read = True
+        if write is not None:
+            write_bytes += write
+            found_write = True
+    if not found_read or not found_write:
+        return None
+    return {"readBytes": read_bytes, "writeBytes": write_bytes}
+
+
+class PoolIoTracker:
+    """Derive per-pool read/write B/s from cumulative ZFS kstat counters."""
+
+    def __init__(self, root: str | Path = POOL_IO_KSTAT_ROOT) -> None:
+        self._root = root
+        self._lock = threading.Lock()
+        self._previous: dict[str, tuple[float, dict[str, int]]] = {}
+
+    def sample(self, pool_names: list[str], now: float | None = None) -> dict[str, dict[str, int | None]]:
+        stamp = time.monotonic() if now is None else float(now)
+        names = [str(name) for name in pool_names if name]
+        results: dict[str, dict[str, int | None]] = {}
+        with self._lock:
+            next_previous: dict[str, tuple[float, dict[str, int]]] = {}
+            for name in names:
+                results[name] = {"readBps": None, "writeBps": None}
+                current = collect_pool_io_counters(name, self._root)
+                if current is None:
+                    continue
+                previous = self._previous.get(name)
+                if previous is not None:
+                    elapsed = stamp - previous[0]
+                    if elapsed > 0:
+                        read_delta = current["readBytes"] - previous[1]["readBytes"]
+                        write_delta = current["writeBytes"] - previous[1]["writeBytes"]
+                        if read_delta >= 0:
+                            results[name]["readBps"] = round(read_delta / elapsed)
+                        if write_delta >= 0:
+                            results[name]["writeBps"] = round(write_delta / elapsed)
+                next_previous[name] = (stamp, current)
+            self._previous = next_previous
+        return results
+
+
+def merge_pools(fast_pools: list[dict], slow_pools: list[dict]) -> list[dict]:
+    """Overlay current fast pool values on the cached slow pool details."""
+    if not fast_pools:
+        return [dict(item) for item in (slow_pools or []) if isinstance(item, dict)]
+    slow_by_name = {
+        item.get("name"): item
+        for item in (slow_pools or [])
+        if isinstance(item, dict) and item.get("name")
+    }
+    merged = []
+    for item in fast_pools:
+        if not isinstance(item, dict):
+            continue
+        pool = dict(item)
+        cached = slow_by_name.get(pool.get("name"))
+        if cached:
+            for key in ("errors", "status", "action", "scan", "datasets"):
+                if key in cached:
+                    pool[key] = cached[key]
+        merged.append(pool)
+    return merged
 
 
 def normalize_device(path: str) -> str:
@@ -3141,6 +3270,7 @@ class Collector:
         self._cpu_tracker = CpuTracker()
         self._rapl_tracker = RaplTracker()
         self._network_tracker = NetworkTracker()
+        self._pool_io_tracker = PoolIoTracker()
         self._slow: dict = {"disks": None, "pools": [], "services": [], "mdArrays": [], "docker": {}, "system": {}, "ups": None, "completed": False}
         self._slow_attempt_at = 0.0
         self._slow_success_at = 0.0
@@ -3225,6 +3355,7 @@ class Collector:
         memory.update({key: value for key, value in (system.get("memory") or {}).items() if key in ("type", "modules")})
         system["memory"] = memory
         merged["system"] = system
+        merged["pools"] = merge_pools(fast.get("pools") or [], merged.get("pools") or [])
         return merged
 
     def _collect_fast(self) -> dict:
@@ -3239,6 +3370,11 @@ class Collector:
         network = self._network_tracker.sample()
         arc = collect_arc()
         pools = collect_pools_fast()
+        io_rates = self._pool_io_tracker.sample([pool.get("name") for pool in pools])
+        for pool in pools:
+            rate = io_rates.get(pool.get("name")) or {}
+            pool["readBps"] = rate.get("readBps")
+            pool["writeBps"] = rate.get("writeBps")
         uptime, boot_time = collect_uptime()
         for sensor in sensors:
             if sensor.get("kind") == "cpu" and cpu.get("temperature") is None:

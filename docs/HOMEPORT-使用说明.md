@@ -69,7 +69,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | 告警 | 按严重程度排序的 SMART、ZFS、温度、电压、阵列、光模块告警 |
 | 处理器与内存 | 环形仪表、功耗、负载均值、频率、进程、交换空间、每核心负载、趋势图 |
 | 机器配置 | CPU、显卡、内存、主板、Debian、内核、ZFS、网卡、电压 |
-| ZFS 存储池 | 健康、容量、碎片率、去重比、数据校验、数据集、ARC |
+| ZFS 存储池 | 健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC |
 | 温度与散热 | CPU / 独立显卡 / NVMe / RECC / 主板温度、风扇、UPS；硬盘温度只在硬盘详情 |
 
 > 硬盘温度仍保留在“硬盘健康”详情和温度告警中；温度与散热卡片不再重复显示“硬盘最高”。
@@ -90,6 +90,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | CPU 封装功耗 | `/sys/class/powercap/intel-rapl:0/energy_uj` |
 | GPU | `nvidia-smi`，或 AMD / Intel DRM、hwmon |
 | ZFS 池容量 / 健康 | `zpool list` |
+| ZFS 池读写速度 | `/proc/spl/kstat/zfs/<pool>/iostats` 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 `objset-*` 的 `nread` / `nwritten`） |
 | ZFS 数据校验 / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 | `/proc/spl/kstat/zfs/arcstats` |

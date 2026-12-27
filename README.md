@@ -48,7 +48,7 @@
 | 总览 | CPU、内存、ZFS ARC 命中率、最高温度四项 KPI，以及全局健康状态 |
 | 告警 | SMART / ZFS / 温度 / 容量 / UPS 汇总，按严重程度排序 |
 | 处理器与内存 | CPU / 内存环形仪表、负载均值、频率、进程数、交换空间、32 线程负载条、趋势窗口（默认约 5 分钟，随采样间隔变化） |
-| ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限 |
+| ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限 |
 | 温度与散热 | CPU、独立显卡、NVMe、RECC 内存、主板温度，风扇转速，APC UPS 状态；硬盘温度在下方硬盘详情 |
 
 > 硬盘温度仍保留在下方“硬盘健康”详情和温度告警中；温度卡片不再重复显示“硬盘最高”。
@@ -431,6 +431,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | CPU 功耗 | `/sys/class/powercap/intel-rapl:0/energy_uj` 差值 |
 | GPU | `nvidia-smi`，或 `/sys/class/drm` 的 AMD / Intel 传感器；功耗来自 hwmon / nvidia-smi |
 | ZFS 容量 / 健康 | `zpool list` |
+| ZFS 池读写速度 | `/proc/spl/kstat/zfs/<pool>/iostats` 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 `objset-*` 的 `nread` / `nwritten`） |
 | ZFS Scrub / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 | `/proc/spl/kstat/zfs/arcstats` |
