@@ -222,8 +222,8 @@ body {
     <h2>使用与部署说明</h2>
     <p class="cover-lead">温度 · ZFS · SMART · 供电 · 阵列 · 网络 · Docker</p>
     <div class="cover-meta">
-      <div><span>版本</span><strong>v1.2.12</strong></div>
-      <div><span>日期</span><strong>2026-12-21</strong></div>
+      <div><span>版本</span><strong>v1.2.13</strong></div>
+      <div><span>日期</span><strong>2026-12-27</strong></div>
       <div><span>适用</span><strong>Debian 12 / 13</strong></div>
     </div>
     <div class="cover-note">内部部署文档 · 只读监控 · 最小权限</div>
@@ -313,11 +313,11 @@ body {
 </tr>
 <tr>
 <td>适用版本</td>
-<td>v1.2.12</td>
+<td>v1.2.13</td>
 </tr>
 <tr>
 <td>更新日期</td>
-<td>2026-12-21</td>
+<td>2026-12-27</td>
 </tr>
 <tr>
 <td>适用系统</td>
@@ -411,7 +411,7 @@ body {
 </tr>
 <tr>
 <td>ZFS 存储池</td>
-<td>健康、容量、碎片率、去重比、数据校验、数据集、ARC</td>
+<td>健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC</td>
 </tr>
 <tr>
 <td>温度与散热</td>
@@ -469,6 +469,10 @@ body {
 <tr>
 <td>ZFS 池容量 / 健康</td>
 <td><code>zpool list</code></td>
+</tr>
+<tr>
+<td>ZFS 池读写速度</td>
+<td><code>/proc/spl/kstat/zfs/&lt;pool&gt;/iostats</code> 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 <code>objset-*</code> 的 <code>nread</code> / <code>nwritten</code>）</td>
 </tr>
 <tr>
 <td>ZFS 数据校验 / 错误</td>
@@ -670,7 +674,7 @@ sudo env INSTALL_DEPS=1 ./install.sh
 sudo env INSTALL_DEPS=1 INSTALL_NVME_SMART=1 ./install.sh
 </code></pre>
 <p>方式二：使用离线发布包</p>
-<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.12.zip
+<pre><code class="language-bash">unzip HOMEPORT-NAS-Monitor-v1.2.13.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 </code></pre>
@@ -1129,11 +1133,16 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <td>2026-12-21</td>
 <td>主服务 HTTP 并发上限 32（超限返回 503），systemd 增加 <code>TasksMax=128</code> / <code>LimitNOFILE=512</code>；企微 Webhook 发送前仅接受官方 HTTPS 端点；Release CI 运行回归测试并锁定 checkout 提交；补充 Docker ACL、Basic Auth HTTPS 与 Nginx 限流说明</td>
 </tr>
+<tr>
+<td>v1.2.13</td>
+<td>2026-12-27</td>
+<td>新增 ZFS 池实时读写速度（池级 I/O 计数差分，旧版回退 objset 汇总）；企微 Webhook 查询参数严格校验并禁止重定向；区分待机盘与 SMART 不可用；install.sh 企微凭据目录与临时文件清理加固</td>
+</tr>
 </tbody>
 </table>
 <p>v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。</p>
 <hr />
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.12</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.13</div>
 </main>
 </body>
 </html>

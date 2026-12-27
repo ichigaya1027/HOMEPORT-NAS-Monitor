@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档名称 | HOMEPORT NAS 状态中心使用与部署说明 |
-| 适用版本 | v1.2.12 |
-| 更新日期 | 2026-12-21 |
+| 适用版本 | v1.2.13 |
+| 更新日期 | 2026-12-27 |
 | 适用系统 | Debian 12（bookworm）/ Debian 13（trixie） |
 | 适用场景 | 自建 NAS、All-in-One、家庭实验室 |
 | 访问方式 | 内网 Web、Tailscale 内网访问 |
@@ -226,7 +226,7 @@ Webhook（不显示输入内容，可留空跳过）。
 方式二：使用离线发布包
 
 ```bash
-unzip HOMEPORT-NAS-Monitor-v1.2.12.zip
+unzip HOMEPORT-NAS-Monitor-v1.2.13.zip
 cd nas-monitor
 # 后续 install.sh 命令与上面相同
 ```
@@ -643,9 +643,10 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 | v1.2.10 | 2026-12-14 | 修复 CPU / 内存趋势图网格线比例错误；抑制 keep-alive 空闲超时的误报日志 |
 | v1.2.11 | 2026-12-20 | 新增企业微信机器人告警推送（systemd 凭据、每日 08:00 状态、异常持续提醒与恢复通知）；完成静态审计 AUD-01–AUD-07 修复（恢复确认、自检解析、数据过期与健康检查、ZFS 数据错误、待机识别、硬盘详情刷新、Docker 代理超时与并发限制）；修正 SMART 提示块错位、md 阵列命名和 AMD 缺省名称 |
 | v1.2.12 | 2026-12-21 | 主服务 HTTP 并发上限 32（超限返回 503），systemd 增加 `TasksMax=128` / `LimitNOFILE=512`；企微 Webhook 发送前仅接受官方 HTTPS 端点；Release CI 运行回归测试并锁定 checkout 提交；补充 Docker ACL、Basic Auth HTTPS 与 Nginx 限流说明 |
+| v1.2.13 | 2026-12-27 | 新增 ZFS 池实时读写速度（池级 I/O 计数差分，旧版回退 objset 汇总）；企微 Webhook 查询参数严格校验并禁止重定向；区分待机盘与 SMART 不可用；install.sh 企微凭据目录与临时文件清理加固 |
 
 > v1.2.7 起未修复 NVMe 设备白名单、UPS 带单位数值和光模块 TX/RX 解析：测试机没有这些硬件，等实际部署机到位后验证并修复。
 
 ---
 
-<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.12</div>
+<div class="doc-end">HOMEPORT · NAS 状态中心 · v1.2.13</div>
