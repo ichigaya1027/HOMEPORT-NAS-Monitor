@@ -542,6 +542,8 @@ lspci -nn | grep -Ei 'vga|3d|display'
 
 如果 AMD / NVIDIA / Intel 显卡都检测不到，页面会直接隐藏机器配置和实时功耗中的显卡项目，不显示空占位。
 
+Aspeed BMC 显卡及其 hwmon 传感器不属于支持范围，会被直接跳过（不当作显卡，也不显示其温度）。
+
 ## 10.4 没有光模块数据
 
 ```bash

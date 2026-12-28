@@ -977,6 +977,7 @@ lspci -nn | grep -Ei 'vga|3d|display'
 <li>AMD / Intel 没有统一编码器占用接口时，编解码显示“—”</li>
 </ul>
 <p>如果 AMD / NVIDIA / Intel 显卡都检测不到，页面会直接隐藏机器配置和实时功耗中的显卡项目，不显示空占位。</p>
+<p>Aspeed BMC 显卡及其 hwmon 传感器不属于支持范围，会被直接跳过（不当作显卡，也不显示其温度）。</p>
 <h2 id="104">10.4 没有光模块数据</h2>
 <pre><code class="language-bash">sudo ethtool &lt;iface&gt;
 sudo ethtool -m &lt;iface&gt;

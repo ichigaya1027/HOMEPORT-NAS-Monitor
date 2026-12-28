@@ -563,6 +563,14 @@ class GpuVisibilityTests(unittest.TestCase):
         self.assertIn('id="powerGrid"', html)
 
 
+class AspeedBmcTests(unittest.TestCase):
+    def test_aspeed_gpu_and_hwmon_are_skipped(self):
+        source = (ROOT / "server/nas_monitor.py").read_text(encoding="utf-8")
+        self.assertIn('IGNORED_HWMON_PREFIXES = ("aspeed",)', source)
+        self.assertIn("if not name or name.startswith(IGNORED_HWMON_PREFIXES):", source)
+        self.assertIn('if vendor_id not in ("0x1002", "0x8086", "0x10de"):', source)
+
+
 class ApiFreshnessTests(unittest.TestCase):
     def test_stale_snapshot_is_not_reported_as_healthy(self):
         now = time.time()

@@ -78,6 +78,8 @@ DEFAULT_SERVICES = [
 
 CPU_HWMON_NAMES = {"k10temp", "coretemp", "zenpower", "cpu_thermal", "soc_thermal", "cpu"}
 GPU_HWMON_NAMES = {"amdgpu", "nouveau", "nvidia", "i915", "xe", "radeon"}
+# Aspeed BMC 的显卡/hwmon 不属于显卡或温度展示范围，直接跳过。
+IGNORED_HWMON_PREFIXES = ("aspeed",)
 DIMM_HWMON_NAMES = {"jc42", "spd5118"}
 SMART_KEY_ATTRS = {1, 5, 9, 10, 12, 160, 184, 187, 188, 190, 194, 196, 197, 198, 199, 231, 232, 233, 241}
 # 只有这些“坏道 / 坏块”属性会参与健康告警。
@@ -1049,7 +1051,7 @@ def collect_hwmon() -> tuple[list[dict], list[dict], list[dict], dict]:
         hwmon_paths = []
     for hwmon in hwmon_paths:
         name = read_text(hwmon / "name").lower()
-        if not name:
+        if not name or name.startswith(IGNORED_HWMON_PREFIXES):
             continue
         if name in CPU_HWMON_NAMES:
             kind = "cpu"
@@ -1190,6 +1192,7 @@ def collect_gpu() -> dict | None:
             continue
         device = card / "device"
         vendor_id = read_text(device / "vendor").lower()
+        # 只支持 AMD / Intel / NVIDIA；Aspeed BMC VGA（0x1a03）等管理显卡直接跳过。
         if vendor_id not in ("0x1002", "0x8086", "0x10de"):
             continue
         driver = ""
