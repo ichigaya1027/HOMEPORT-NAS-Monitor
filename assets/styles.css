@@ -2038,6 +2038,14 @@ html[data-theme="light"] .capacity-track {
   gap: 6px;
 }
 
+.power-grid.is-no-gpu {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.power-item[hidden] {
+  display: none;
+}
+
 .power-item {
   min-width: 0;
   padding: 8px 9px;

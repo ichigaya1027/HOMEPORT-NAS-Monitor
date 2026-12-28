@@ -965,17 +965,19 @@
         number(cpu.maxGhz) ? number(cpu.maxGhz).toFixed(1) + " GHz 加速" : null
       ].filter(Boolean).join(" · ") || "—"
     });
-    rows.push({
-      label: "显卡",
-      icon: "chip",
-      value: gpu && gpu.name ? gpu.name : "未检测到独立显卡",
-      sub: gpu ? [
-        gpu.vendor || null,
-        number(gpu.memoryTotalBytes) ? formatBytes(gpu.memoryTotalBytes) + " 显存" : null,
-        number(gpu.usage) !== null ? "占用 " + gpu.usage + "%" : null,
-        gpu.driver ? "驱动 " + gpu.driver : null
-      ].filter(Boolean).join(" · ") || "—" : "使用 CPU 渲染"
-    });
+    if (gpu) {
+      rows.push({
+        label: "显卡",
+        icon: "chip",
+        value: gpu.name || "GPU",
+        sub: [
+          gpu.vendor || null,
+          number(gpu.memoryTotalBytes) ? formatBytes(gpu.memoryTotalBytes) + " 显存" : null,
+          number(gpu.usage) !== null ? "占用 " + gpu.usage + "%" : null,
+          gpu.driver ? "驱动 " + gpu.driver : null
+        ].filter(Boolean).join(" · ") || "—"
+      });
+    }
     rows.push({
       label: "内存",
       icon: "memory",
@@ -1247,6 +1249,9 @@
     }
 
     const power = state.snapshot.power || {};
+    const powerGrid = $("#powerGrid");
+    if (powerGrid) powerGrid.classList.toggle("is-no-gpu", !gpu);
+    $$(".gpu-power-item").forEach(function (item) { item.hidden = !gpu; });
     const cpuPower = number(power.cpuPackageWatts);
     setText("cpuPower", cpuPower === null ? "—" : cpuPower.toFixed(1) + " W");
     const gpuPower = gpu ? number(gpu.powerWatts) : null;

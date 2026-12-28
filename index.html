@@ -290,11 +290,11 @@
 
           <div class="power-section">
             <div class="section-line"><span>实时功耗</span><span class="muted">不含整机总功耗</span></div>
-            <div class="power-grid">
+            <div class="power-grid" id="powerGrid">
               <div class="power-item"><span>CPU 封装</span><strong id="cpuPower">—</strong></div>
-              <div class="power-item"><span>显卡</span><strong id="gpuPower">—</strong></div>
-              <div class="power-item"><span>显卡占用</span><strong id="gpuUsage">—</strong></div>
-              <div class="power-item"><span>编解码</span><strong id="gpuCodec">—</strong></div>
+              <div class="power-item gpu-power-item" hidden><span>显卡</span><strong id="gpuPower">—</strong></div>
+              <div class="power-item gpu-power-item" hidden><span>显卡占用</span><strong id="gpuUsage">—</strong></div>
+              <div class="power-item gpu-power-item" hidden><span>编解码</span><strong id="gpuCodec">—</strong></div>
             </div>
           </div>
 

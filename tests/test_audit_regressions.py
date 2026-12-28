@@ -552,6 +552,17 @@ class InstallScriptWecomHardeningTests(unittest.TestCase):
         self.assertEqual(text.count('install -d -m 700 "${WECOM_DIR}"'), 1)
 
 
+class GpuVisibilityTests(unittest.TestCase):
+    def test_missing_gpu_hides_config_and_power_rows(self):
+        app = (ROOT / "assets/app.js").read_text(encoding="utf-8")
+        html = (ROOT / "index.html").read_text(encoding="utf-8")
+        self.assertIn('$$(".gpu-power-item").forEach(function (item) { item.hidden = !gpu; });', app)
+        self.assertIn('powerGrid.classList.toggle("is-no-gpu", !gpu)', app)
+        self.assertNotIn("未检测到独立显卡", app)
+        self.assertEqual(html.count('class="power-item gpu-power-item" hidden'), 3)
+        self.assertIn('id="powerGrid"', html)
+
+
 class ApiFreshnessTests(unittest.TestCase):
     def test_stale_snapshot_is_not_reported_as_healthy(self):
         now = time.time()

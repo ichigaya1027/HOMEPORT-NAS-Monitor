@@ -540,6 +540,8 @@ lspci -nn | grep -Ei 'vga|3d|display'
 - Intel：`xe` / `i915` / hwmon
 - AMD / Intel 没有统一编码器占用接口时，编解码显示“—”
 
+如果 AMD / NVIDIA / Intel 显卡都检测不到，页面会直接隐藏机器配置和实时功耗中的显卡项目，不显示空占位。
+
 ## 10.4 没有光模块数据
 
 ```bash

@@ -134,6 +134,7 @@ sensors | grep -i -A2 'jc42\|dimm'
 - **AMD**：`amdgpu` DRM / hwmon，读取温度、功耗、占用、VRAM
 - **Intel 独显**：`xe` / `i915` DRM / hwmon，读取温度、功耗、占用、显存
 - 多显卡时优先选择独显；AMD / Intel 没有统一的编码器占用接口时，编解码显示“—”
+- 检测不到 AMD / NVIDIA / Intel 显卡时，机器配置和实时功耗中的显卡项目直接隐藏，不显示空占位
 
 ### 磁盘阵列
 
