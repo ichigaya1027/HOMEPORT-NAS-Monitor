@@ -451,6 +451,29 @@
           </div>
         </article>
 
+        <article class="card card--usage" aria-labelledby="usageTitle">
+          <header class="card-head card-head--wrap">
+            <div class="card-title-wrap">
+              <span class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-drive"></use></svg></span>
+              <div>
+                <h2 id="usageTitle">存储空间</h2>
+                <p>所有本地存储对象 · 同级展示</p>
+              </div>
+            </div>
+            <span class="state-pill" id="usageMeta">—</span>
+          </header>
+
+          <div class="usage-list" id="usageList">
+            <div class="skeleton skeleton-row"></div>
+            <div class="skeleton skeleton-row"></div>
+          </div>
+
+          <p class="table-note">
+            <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+            <span class="table-note-text">按最终挂载的文件系统和 ZFS 池统计；底层 MD / LVM / ZFS 成员设备不重复累加。ZFS 使用根数据集可用容量，其他文件系统排除 root 保留块。</span>
+          </p>
+        </article>
+
         <article class="card card--thermal" aria-labelledby="thermalTitle">
           <header class="card-head">
             <div class="card-title-wrap">

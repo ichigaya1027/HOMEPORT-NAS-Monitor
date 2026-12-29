@@ -52,6 +52,7 @@
 | 处理器与内存 | CPU / 内存环形仪表、负载均值、频率、进程数、交换空间、32 线程负载条、趋势窗口（默认约 5 分钟，随采样间隔变化） |
 | 总览 · 存储空间占用 | 汇总所有本地存储对象（ZFS 池按逻辑容量计一次，非 ZFS 的独立单盘/单分区文件系统按实际文件系统身份去重），显示已用 / 总量、使用率进度条和剩余容量；总量只算用户可用容量，不含 ZFS 池级保留和文件系统 root 保留块 |
 | ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限，以及 ARC 命中率与占用趋势 |
+| 存储空间 | 同级列出 ZFS 池与独立本地文件系统（ZFS / Btrfs / ext4 / XFS / F2FS 等），显示名称、类型、挂载点、已用 / 总量、可用容量、使用率和进度条；底层 MD / LVM / ZFS 成员设备不重复累加 |
 | 温度与散热 | CPU、独立显卡、NVMe、RECC 内存、主板温度，风扇转速，APC UPS 状态；硬盘温度在下方硬盘详情 |
 
 > 硬盘温度仍保留在下方“硬盘健康”详情和温度告警中；温度卡片不再重复显示“硬盘最高”。
@@ -440,8 +441,8 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | ZFS Scrub / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
-| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list`（独立模块 `server/storage_scan.py`，按逻辑文件系统身份去重，系统根/引导分区不计；总量为 `used + available`，ZFS 用根数据集口径，与 `df` / fnOS 一致） |
-| 存储空间排除/去重详情 | `storage.usage.objects`（逐项逻辑容量）、`excluded`（系统分区）、`duplicates`（同一文件系统的多次挂载）、`diagnostics`（无法可靠识别的对象） |
+| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`（独立模块 `server/storage_scan.py`，按最终逻辑文件系统身份去重，系统根/引导分区不计；沿 MD / LVM 依赖追踪底层设备；总量为 `used + available`，ZFS 用根数据集口径，与 `df` / fnOS 一致） |
+| 存储空间排除/去重详情 | `storage.usage.objects`（逐项逻辑容量、类型、挂载点与 `layers` 容器层）、`excluded`（系统分区与已被上层覆盖的 MD / LVM / 成员盘）、`duplicates`（同一文件系统的多次挂载、Btrfs 多设备 / 子卷）、`diagnostics`（无法可靠识别的对象、用途未知的 MD、容量读取失败） |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |

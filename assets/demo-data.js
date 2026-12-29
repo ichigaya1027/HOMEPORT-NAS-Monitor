@@ -517,12 +517,31 @@
           }
         ],
         usage: {
-          totalBytes: poolSize,
-          usedBytes: poolAlloc,
-          freeBytes: poolFree,
-          usedPercent: round(poolCapacity, 1),
+          totalBytes: poolSize + 96 * TiB,
+          usedBytes: poolAlloc + 48 * TiB,
+          freeBytes: poolFree + 48 * TiB,
+          availableBytes: poolFree + 48 * TiB,
+          usedPercent: round((poolAlloc + 48 * TiB) / (poolSize + 96 * TiB) * 100, 1),
           objectCount: 2,
-          objects: [],
+          objects: [
+            {
+              id: "zfs:vault", kind: "zfs", name: "vault", displayName: "vault",
+              fsType: "zfs", typeLabel: "ZFS", mountpoint: "/mnt/vault",
+              mountpoints: ["/mnt/vault", "/mnt/vault/media"], device: "zpool:vault",
+              totalBytes: poolSize, usedBytes: poolAlloc, freeBytes: poolFree,
+              availableBytes: poolFree, usedPercent: round(poolCapacity, 1),
+              layers: ["ZFS"], identity: { type: "zfs-pool", name: "vault", id: "zfs:vault" }
+            },
+            {
+              id: "ext4:dev:259:5", kind: "filesystem", name: "/mnt/data", displayName: "/mnt/data",
+              fsType: "ext4", typeLabel: "ext4", mountpoint: "/mnt/data",
+              mountpoints: ["/mnt/data"], device: "/dev/nvme1n1p1",
+              totalBytes: 96 * TiB, usedBytes: 48 * TiB, freeBytes: 48 * TiB,
+              availableBytes: 48 * TiB, usedPercent: 50,
+              layers: ["MD RAID", "LVM", "ext4"],
+              identity: { type: "block-filesystem", fsType: "ext4", majorMinor: "259:5", id: "ext4:dev:259:5" }
+            }
+          ],
           excluded: [],
           duplicates: [],
           diagnostics: []

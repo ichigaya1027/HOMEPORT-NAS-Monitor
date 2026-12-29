@@ -665,14 +665,35 @@ class StorageScanTests(unittest.TestCase):
         stats.f_bavail = available if available is not None else total - used
         return stats
 
-    def _scan(self, mounts, pools=None, stats=None, zfs_usage=None):
+    def _scan(self, mounts, pools=None, stats=None, zfs_usage=None, topology=None, zfs_members=None):
         stats = stats or {}
         return storage_scan.build_storage_usage(
             mounts,
             pools or [],
             statfs=lambda target: stats.get(target, self._stat(0, 0)),
             zfs_dataset_usage=zfs_usage,
+            topology=topology,
+            zfs_members=zfs_members,
         )
+
+    @staticmethod
+    def _topology(devices=None, btrfs_fsid=None, zfs_members=None):
+        return {
+            "devices": devices or {},
+            "btrfsFsid": btrfs_fsid or {},
+            "zfsMembers": zfs_members or {},
+        }
+
+    @staticmethod
+    def _device(kind, major_minor, slaves=None, parent=None):
+        return {
+            "kind": kind,
+            "detail": "",
+            "majorMinor": major_minor,
+            "slaves": slaves or [],
+            "holders": [],
+            "parent": parent or "",
+        }
 
     def test_system_root_and_efi_excluded_but_data_fs_on_system_disk_kept(self):
         mounts = [
@@ -828,6 +849,319 @@ class StorageScanTests(unittest.TestCase):
         self.assertEqual(result["totalBytes"], 5000)
         self.assertEqual(result["freeBytes"], 4700)
         self.assertEqual([item["name"] for item in result["objects"]], ["tank"])
+
+    # ------------------------------------------------------------------
+    # Generic storage topologies (implementation-plan acceptance cases)
+    # ------------------------------------------------------------------
+
+    def test_only_zfs_pool(self):
+        pools = [{
+            "name": "vault",
+            "sizeBytes": 2000,
+            "allocBytes": 500,
+            "freeBytes": 1400,
+            "health": "ONLINE",
+        }]
+        zfs_usage = {"vault": {"rootDataset": "vault", "usedBytes": 500, "availableBytes": 1400}}
+        result = self._scan([], pools=pools, zfs_usage=zfs_usage)
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["kind"], "zfs")
+        self.assertEqual(result["totalBytes"], 1900)
+        self.assertEqual(result["availableBytes"], 1400)
+
+    def test_only_standalone_ext4_partition(self):
+        mounts = [self._mount("/mnt/data", "/dev/sdb1", "ext4", "8:17")]
+        result = self._scan(mounts, stats={"/mnt/data": self._stat(1000, 250)})
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["fsType"], "ext4")
+        self.assertEqual(result["objects"][0]["typeLabel"], "ext4")
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertEqual(result["availableBytes"], 750)
+
+    def test_only_standalone_btrfs_partition(self):
+        mounts = [self._mount("/mnt/btrfs", "/dev/sdc1", "btrfs", "8:33")]
+        result = self._scan(mounts, stats={"/mnt/btrfs": self._stat(2000, 600)})
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["fsType"], "btrfs")
+        self.assertEqual(result["objects"][0]["typeLabel"], "Btrfs")
+        self.assertEqual(result["totalBytes"], 2000)
+        self.assertEqual(result["availableBytes"], 1400)
+
+    def test_zfs_and_standalone_filesystem_are_siblings(self):
+        mounts = [
+            self._mount("/mnt/archive", "/dev/sdc1", "xfs", "8:33"),
+            self._mount("/vol2", "vault", "zfs", "0:39"),
+        ]
+        pools = [{"name": "vault", "sizeBytes": 4000, "allocBytes": 1000, "freeBytes": 3000, "health": "ONLINE"}]
+        zfs_usage = {"vault": {"rootDataset": "vault", "usedBytes": 1000, "availableBytes": 3000}}
+        result = self._scan(mounts, pools=pools, zfs_usage=zfs_usage, stats={"/mnt/archive": self._stat(500, 100)})
+        self.assertEqual(result["objectCount"], 2)
+        self.assertEqual(result["totalBytes"], 4500)
+        self.assertEqual(sorted(item["fsType"] for item in result["objects"]), ["xfs", "zfs"])
+        self.assertEqual(sorted(item["typeLabel"] for item in result["objects"]), ["XFS", "ZFS"])
+
+    def test_system_disk_md_and_independent_data_partition(self):
+        mounts = [
+            self._mount("/", "/dev/md0", "ext4", "9:0"),
+            self._mount("/boot/efi", "/dev/sda1", "vfat", "8:1"),
+            self._mount("/mnt/data", "/dev/sda2", "ext4", "8:2"),
+        ]
+        devices = {
+            "md0": self._device("md", "9:0", slaves=["sda1", "sdb1"]),
+            "sda1": self._device("part", "8:1", parent="sda"),
+            "sdb1": self._device("part", "8:17", parent="sdb"),
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+            "sdb": self._device("disk", "8:16"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/mnt/data": self._stat(1000, 300), "/": self._stat(1000, 400)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/mnt/data")
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertTrue(any(item.get("name") == "md0" for item in result["excluded"]))
+
+    def test_data_disk_md_raid_counted_through_filesystem(self):
+        mounts = [self._mount("/mnt/raid-data", "/dev/md1", "ext4", "9:1")]
+        devices = {
+            "md1": self._device("md", "9:1", slaves=["sdc1", "sdd1"]),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+            "sdd1": self._device("part", "8:49", parent="sdd"),
+            "sdc": self._device("disk", "8:32"),
+            "sdd": self._device("disk", "8:48"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/mnt/raid-data": self._stat(4000, 1500)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/mnt/raid-data")
+        self.assertEqual(result["totalBytes"], 4000)
+        self.assertIn("MD RAID", result["objects"][0]["layers"])
+        self.assertTrue(any(item.get("name") == "md1" for item in result["excluded"]))
+
+    def test_system_and_data_md_arrays_are_handled_separately(self):
+        mounts = [
+            self._mount("/", "/dev/md0", "ext4", "9:0"),
+            self._mount("/mnt/data", "/dev/md1", "xfs", "9:1"),
+        ]
+        devices = {
+            "md0": self._device("md", "9:0", slaves=["sda1", "sdb1"]),
+            "md1": self._device("md", "9:1", slaves=["sdc1", "sdd1"]),
+            "sda1": self._device("part", "8:1", parent="sda"),
+            "sdb1": self._device("part", "8:17", parent="sdb"),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+            "sdd1": self._device("part", "8:49", parent="sdd"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(1000, 400), "/mnt/data": self._stat(5000, 2000)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/mnt/data")
+        self.assertEqual(result["objects"][0]["fsType"], "xfs")
+        excluded_names = {item.get("name") for item in result["excluded"]}
+        self.assertIn("md0", excluded_names)
+        self.assertIn("md1", excluded_names)
+
+    def test_lvm_logical_volume_filesystem(self):
+        mounts = [self._mount("/mnt/lvm-data", "/dev/mapper/vg-data", "ext4", "253:7")]
+        devices = {
+            "dm-0": self._device("lvm", "253:7", slaves=["pv1"]),
+            "pv1": self._device("part", "8:33", parent="sdc"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/mnt/lvm-data": self._stat(8000, 3000)},
+            topology=self._topology(devices, btrfs_fsid={"dm-0": "fsid"}),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/mnt/lvm-data")
+        self.assertIn("LVM", result["objects"][0]["layers"])
+        self.assertEqual(sum(item["totalBytes"] for item in result["objects"]), 8000)
+
+    def test_same_filesystem_multiple_mountpoints_counted_once(self):
+        mounts = [
+            self._mount("/mnt/a", "/dev/mapper/vg-data", "xfs", "253:7"),
+            self._mount("/mnt/b", "/dev/mapper/vg-data", "xfs", "253:7"),
+        ]
+        result = self._scan(mounts, stats={"/mnt/a": self._stat(1000, 200)})
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertTrue(any(item.get("reason") == "same-filesystem-identity" for item in result["duplicates"]))
+
+    def test_btrfs_multi_device_and_subvolumes_use_filesystem_identity(self):
+        mounts = [
+            self._mount("/mnt/btrfs", "/dev/sdb1", "btrfs", "0:52"),
+            self._mount("/mnt/btrfs/data", "/dev/sdc1", "btrfs", "0:53"),
+        ]
+        devices = {
+            "sdb1": self._device("part", "8:17", parent="sdb"),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/mnt/btrfs": self._stat(3000, 900)},
+            topology=self._topology(devices, btrfs_fsid={"sdb1": "fsid-btrfs", "sdc1": "fsid-btrfs"}),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["totalBytes"], 3000)
+        self.assertEqual(result["availableBytes"], 2100)
+        excluded_names = {item.get("name") for item in result["excluded"]}
+        self.assertIn("sdb1", excluded_names)
+        self.assertIn("sdc1", excluded_names)
+
+    def test_md_member_lvm_pv_and_zfs_member_not_double_counted(self):
+        mounts = [
+            self._mount("/mnt/data", "/dev/mapper/vg-data", "ext4", "253:7"),
+            self._mount("/vol2", "vault", "zfs", "0:39"),
+        ]
+        pools = [{"name": "vault", "sizeBytes": 4000, "allocBytes": 1000, "freeBytes": 3000, "health": "ONLINE"}]
+        zfs_usage = {"vault": {"rootDataset": "vault", "usedBytes": 1000, "availableBytes": 3000}}
+        devices = {
+            "dm-0": self._device("lvm", "253:7", slaves=["md0"]),
+            "md0": self._device("md", "9:0", slaves=["sdc1", "sdd1"]),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+            "sdd1": self._device("part", "8:49", parent="sdd"),
+            "sdb1": self._device("part", "8:17", parent="sdb"),
+        }
+        result = self._scan(
+            mounts,
+            pools=pools,
+            stats={"/mnt/data": self._stat(8000, 2000)},
+            zfs_usage=zfs_usage,
+            topology=self._topology(devices),
+            zfs_members={"vault": ["/dev/sdb1"]},
+        )
+        self.assertEqual(result["objectCount"], 2)
+        self.assertEqual(result["totalBytes"], 12000)
+        excluded_names = {item.get("name") for item in result["excluded"]}
+        for name in ("md0", "sdc1", "sdd1", "sdb1"):
+            self.assertIn(name, excluded_names)
+
+    def test_data_partition_on_system_disk_is_counted(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/vol1", "/dev/sda3", "btrfs", "8:3"),
+        ]
+        devices = {
+            "sda": self._device("disk", "8:0"),
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda3": self._device("part", "8:3", parent="sda"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(1000, 300), "/vol1": self._stat(4000, 1000)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/vol1")
+        self.assertEqual(result["totalBytes"], 4000)
+
+    def test_unknown_filesystem_recorded_in_diagnostics(self):
+        mounts = [self._mount("/mnt/weird", "weird", "unknownfs", "0:60")]
+        result = self._scan(mounts)
+        self.assertEqual(result["objectCount"], 0)
+        self.assertTrue(any(item.get("code") == "unsupported-filesystem" for item in result["diagnostics"]))
+
+    def test_capacity_read_failure_does_not_produce_bad_totals(self):
+        mounts = [
+            self._mount("/mnt/bad", "/dev/sdb1", "ext4", "8:17"),
+            self._mount("/mnt/good", "/dev/sdc1", "ext4", "8:33"),
+        ]
+
+        def statfs(target):
+            if target == "/mnt/bad":
+                raise OSError("permission denied")
+            return self._stat(1000, 300)
+
+        result = storage_scan.build_storage_usage(mounts, [], statfs=statfs)
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertEqual(result["usedBytes"], 300)
+        self.assertTrue(any(item.get("code") == "statfs-failed" for item in result["diagnostics"]))
+
+    def test_vol1_through_md_lvm_is_counted(self):
+        mounts = [self._mount("/vol1", "/dev/mapper/trim-0", "btrfs", "0:52")]
+        devices = {
+            "dm-0": self._device("lvm", "253:0", slaves=["md0"]),
+            "md0": self._device("md", "9:0", slaves=["sda3"]),
+            "sda3": self._device("part", "8:3", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+            "sda2": self._device("part", "8:2", parent="sda"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/vol1": self._stat(3000, 900)},
+            topology=self._topology(devices, btrfs_fsid={"dm-0": "fsid-vol1"}),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/vol1")
+        self.assertEqual(result["objects"][0]["fsType"], "btrfs")
+        self.assertEqual(result["totalBytes"], 3000)
+        self.assertEqual(result["availableBytes"], 2100)
+
+    def test_f2fs_normal_mount(self):
+        mounts = [self._mount("/mnt/hm-smr", "/dev/sdd1", "f2fs", "8:49")]
+        result = self._scan(mounts, stats={"/mnt/hm-smr": self._stat(2048, 512)})
+        self.assertEqual(result["objectCount"], 1)
+        object_ = result["objects"][0]
+        self.assertEqual(object_["fsType"], "f2fs")
+        self.assertEqual(object_["typeLabel"], "F2FS")
+        self.assertEqual(object_["totalBytes"], 2048)
+        self.assertEqual(object_["usedBytes"], 512)
+        self.assertEqual(object_["availableBytes"], 1536)
+        self.assertEqual(result["availableBytes"], 1536)
+
+    def test_f2fs_capacity_read_failure(self):
+        mounts = [self._mount("/mnt/hm-smr", "/dev/sdd1", "f2fs", "8:49")]
+
+        def failing_statfs(target):
+            raise OSError("io error")
+
+        result = storage_scan.build_storage_usage(mounts, [], statfs=failing_statfs)
+        self.assertEqual(result["objectCount"], 0)
+        self.assertEqual(result["totalBytes"], 0)
+        self.assertEqual(result["availableBytes"], 0)
+        self.assertTrue(any(item.get("code") == "statfs-failed" for item in result["diagnostics"]))
+
+    def test_f2fs_duplicate_mounts_are_deduplicated(self):
+        mounts = [
+            self._mount("/mnt/hm-smr", "/dev/sdd1", "f2fs", "8:49"),
+            self._mount("/mnt/hm-smr/alias", "/dev/sdd1", "f2fs", "8:49", root="/alias"),
+        ]
+        result = self._scan(mounts, stats={"/mnt/hm-smr": self._stat(2048, 512)})
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["totalBytes"], 2048)
+        self.assertTrue(any(item.get("reason") == "same-filesystem-identity" for item in result["duplicates"]))
+
+    def test_unknown_md_array_recorded_in_diagnostics(self):
+        devices = {
+            "md9": self._device("md", "9:9", slaves=["sde1", "sdf1"]),
+            "sde1": self._device("part", "8:65", parent="sde"),
+            "sdf1": self._device("part", "8:81", parent="sdf"),
+        }
+        result = self._scan([], stats={}, topology=self._topology(devices))
+        self.assertTrue(any(item.get("code") == "md-purpose-unknown" and item.get("name") == "md9"
+                            for item in result["diagnostics"]))
+        self.assertEqual(result["objectCount"], 0)
+
+    def test_dependency_topology_failure_does_not_break_capacity(self):
+        mounts = [self._mount("/vol1", "/dev/mapper/trim-0", "btrfs", "0:52")]
+        # No sysfs topology at all: the final filesystem is still counted.
+        result = self._scan(
+            mounts,
+            stats={"/vol1": self._stat(3000, 900)},
+            topology=self._topology(),
+        )
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["totalBytes"], 3000)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/vol1")
 
 
 

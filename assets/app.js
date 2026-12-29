@@ -409,6 +409,10 @@
     snapshot.storage.disks = Array.isArray(snapshot.storage.disks) ? snapshot.storage.disks : [];
     snapshot.storage.arc = snapshot.storage.arc || {};
     snapshot.storage.usage = snapshot.storage.usage || {};
+    snapshot.storage.usage.objects = Array.isArray(snapshot.storage.usage.objects) ? snapshot.storage.usage.objects : [];
+    snapshot.storage.usage.excluded = Array.isArray(snapshot.storage.usage.excluded) ? snapshot.storage.usage.excluded : [];
+    snapshot.storage.usage.duplicates = Array.isArray(snapshot.storage.usage.duplicates) ? snapshot.storage.usage.duplicates : [];
+    snapshot.storage.usage.diagnostics = Array.isArray(snapshot.storage.usage.diagnostics) ? snapshot.storage.usage.diagnostics : [];
     snapshot.storage.pools.forEach(function (pool) {
       pool.datasets = Array.isArray(pool.datasets) ? pool.datasets : [];
       pool.scan = pool.scan || null;
@@ -731,6 +735,7 @@
     renderPerformance();
     renderConfig();
     renderZfs();
+    renderUsage();
     renderThermal();
     renderDisks();
     renderNetwork();
@@ -1203,6 +1208,60 @@
       return formatShortDate(scan.endedAt) + " · " + errors + " 错误";
     }
     return typeLabel + " 完成";
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* render: generic storage objects                                    */
+  /* ------------------------------------------------------------------ */
+
+  function renderUsage() {
+    const usage = state.snapshot.storage.usage || {};
+    const objects = Array.isArray(usage.objects) ? usage.objects : [];
+    const list = $("#usageList");
+    if (!list) return;
+    setText("usageMeta", objects.length ? objects.length + " 个对象" : "—");
+
+    if (!objects.length) {
+      list.innerHTML = '<p class="disk-unavailable">' +
+        (usage.diagnostics && usage.diagnostics.length
+          ? "暂无可展示的存储对象；扫描诊断：" + escapeHtml(usage.diagnostics[0].detail || usage.diagnostics[0].code || "未知")
+          : "暂无可展示的存储对象。") +
+        "</p>";
+      return;
+    }
+
+    list.innerHTML = objects.map(function (item) {
+      const fsType = String(item.fsType || item.kind || "");
+      const label = item.typeLabel || (fsType ? fsType.toUpperCase() : "未知");
+      const name = item.displayName || item.name || item.mountpoint || "存储对象";
+      const targets = Array.isArray(item.mountpoints) ? item.mountpoints : (item.mountpoint ? [item.mountpoint] : []);
+      const mountText = targets.length
+        ? targets.slice(0, 2).join(" · ") + (targets.length > 2 ? " · 另 " + (targets.length - 2) + " 个挂载点" : "")
+        : (item.kind === "zfs" ? "ZFS 池" : "未挂载");
+      const layers = Array.isArray(item.layers) ? item.layers.filter(Boolean) : [];
+      const layerText = layers.length > 1 ? layers.join(" → ") : (layers[0] || mountText);
+      const used = number(item.usedBytes);
+      const total = number(item.totalBytes);
+      const available = number(item.availableBytes, total !== null && used !== null ? total - used : null);
+      const percent = number(item.usedPercent, used !== null && total ? used / total * 100 : null);
+      const level = percent !== null && percent >= 95 ? "is-critical" : percent !== null && percent >= 85 ? "is-warning" : "";
+      return (
+        '<div class="usage-row">' +
+          '<div class="usage-main">' +
+            '<div class="usage-name"><span>' + escapeHtml(name) + "</span></div>" +
+            '<div class="usage-sub">' + escapeHtml(mountText) + "</div>" +
+          "</div>" +
+          '<span class="usage-type">' + escapeHtml(label) + "</span>" +
+          '<div class="usage-capacity">' +
+            '<div class="usage-pair"><span>' + escapeHtml(formatCapacityPair(used, total)) + "</span>" +
+              '<span>可用 <strong>' + escapeHtml(formatBytes(available)) + "</strong></span></div>" +
+            '<div class="usage-track"><span class="' + level + '" style="width:' + clamp(percent || 0, 0, 100).toFixed(1) + '%"></span></div>' +
+          "</div>" +
+          '<span class="usage-percent">' + (percent === null ? "—" : escapeHtml(formatPercent(percent)) + "%") + "</span>" +
+          '<div class="usage-sub" style="grid-column:1 / -1">' + escapeHtml(layerText) + "</div>" +
+        "</div>"
+      );
+    }).join("");
   }
 
   /* ------------------------------------------------------------------ */

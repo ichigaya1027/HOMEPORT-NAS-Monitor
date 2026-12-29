@@ -870,6 +870,7 @@ html[data-theme="light"] .theme-icon-sun {
   grid-template-areas:
     "perf perf perf perf perf perf perf perf config config config config"
     "zfs zfs zfs zfs zfs zfs zfs thermal thermal thermal thermal thermal"
+    "usage usage usage usage usage usage usage usage usage usage usage usage"
     "disks disks disks disks disks disks disks disks side side side side";
   gap: 18px;
   align-items: start;
@@ -913,6 +914,7 @@ html[data-theme="light"] .card {
 .card--performance { grid-area: perf; animation-delay: 0.03s; }
 .card--config { grid-area: config; animation-delay: 0.08s; }
 .card--zfs { grid-area: zfs; animation-delay: 0.13s; }
+.card--usage { grid-area: usage; animation-delay: 0.15s; }
 .card--thermal { grid-area: thermal; animation-delay: 0.18s; }
 .card--disks { grid-area: disks; animation-delay: 0.23s; }
 .card--side { grid-area: side; animation-delay: 0.28s; }
@@ -1799,6 +1801,120 @@ html[data-theme="light"] .capacity-track {
   font-size: 8px;
   line-height: 1.6;
   text-transform: uppercase;
+}
+
+/* ---------- storage objects ---------- */
+.usage-list {
+  display: grid;
+  gap: 9px;
+}
+
+.usage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(72px, 0.5fr) minmax(0, 1.2fr) minmax(64px, 0.4fr);
+  gap: 8px 14px;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.usage-row:last-child {
+  border-bottom: 0;
+}
+
+.usage-main {
+  min-width: 0;
+}
+
+.usage-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-name span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-sub {
+  margin-top: 3px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.usage-type {
+  justify-self: start;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.usage-capacity {
+  min-width: 0;
+}
+
+.usage-pair {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  white-space: nowrap;
+}
+
+.usage-pair strong {
+  color: var(--text-soft);
+  font-weight: 550;
+}
+
+.usage-track {
+  height: 4px;
+  margin-top: 5px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.usage-track span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #2bcdb1 0%, var(--accent) 56%, #74e7d2 100%);
+}
+
+.usage-track span.is-warning {
+  background: linear-gradient(90deg, #e8a93e, var(--amber));
+}
+
+.usage-track span.is-critical {
+  background: linear-gradient(90deg, #e75b65, var(--red));
+}
+
+.usage-percent {
+  justify-self: end;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 /* ---------- thermal ---------- */
@@ -3151,6 +3267,7 @@ html[data-theme="light"] .skeleton::after {
       "perf perf"
       "config thermal"
       "zfs zfs"
+      "usage usage"
       "disks disks"
       "side side";
   }
@@ -3331,6 +3448,7 @@ html[data-theme="light"] .skeleton::after {
       "perf"
       "config"
       "zfs"
+      "usage"
       "thermal"
       "disks"
       "side";

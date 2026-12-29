@@ -414,6 +414,10 @@ body {
 <td>健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势</td>
 </tr>
 <tr>
+<td>存储空间</td>
+<td>同级列出 ZFS 池与独立本地文件系统（ZFS / Btrfs / ext4 / XFS / F2FS 等），显示名称、类型、挂载点、已用 / 总量、可用容量、使用率和进度条</td>
+</tr>
+<tr>
 <td>温度与散热</td>
 <td>CPU / 独立显卡 / NVMe / RECC / 主板温度、风扇、UPS；硬盘温度只在硬盘详情</td>
 </tr>
@@ -488,7 +492,7 @@ body {
 </tr>
 <tr>
 <td>存储空间汇总</td>
-<td><code>/proc/self/mountinfo</code> + <code>statvfs</code> + <code>zpool list</code> + <code>zfs list</code>；按逻辑文件系统身份去重，系统根/引导分区不计；总量为 <code>used + available</code>，不含文件系统保留空间</td>
+<td><code>/proc/self/mountinfo</code> + <code>statvfs</code> + <code>zpool list</code> + <code>zfs list</code> + <code>/sys/class/block</code>；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计；总量为 <code>used + available</code>，不含文件系统保留空间</td>
 </tr>
 <tr>
 <td>硬盘列表</td>
