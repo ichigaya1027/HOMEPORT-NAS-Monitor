@@ -696,8 +696,8 @@ html[data-theme="light"] .theme-icon-sun {
 }
 
 .kpi-value--storage {
-  font-size: 19px;
-  letter-spacing: -0.035em;
+  font-size: clamp(12px, 3.45vw, 19px);
+  letter-spacing: -0.04em;
   white-space: nowrap;
 }
 
@@ -3227,7 +3227,7 @@ html[data-theme="light"] .skeleton::after {
   }
 
   .kpi-value--storage {
-    font-size: 16px;
+    font-size: clamp(12px, 3.2vw, 16px);
   }
 
   .perf-body {
