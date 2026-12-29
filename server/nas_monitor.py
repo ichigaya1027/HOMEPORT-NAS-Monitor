@@ -37,6 +37,7 @@ import signal
 import socket
 import storage_scan
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -53,6 +54,8 @@ ASSETS_DIR = BASE_DIR / "assets"
 VERSION = "1.2.13"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
+DEFAULT_STORAGE_INTERVAL = 30
+STORAGE_SCAN_TIMEOUT = 15.0
 DOCKER_MAX_RESPONSE = 8 * 1024 * 1024
 MAX_CLIENTS = 32
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
@@ -172,7 +175,14 @@ def temperature_severity(kind: str | None, value) -> str | None:
 
 
 def command_path(name: str) -> str | None:
-    return shutil.which(name)
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/sbin", "/usr/sbin"):
+        candidate = Path(prefix) / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def run(args: list[str], timeout: float = 4.0) -> tuple[int, str, str]:
@@ -218,7 +228,7 @@ def as_int(value, default=None):
         if value is None or value == "":
             return default
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -227,7 +237,7 @@ def as_float(value, default=None):
         if value is None or value == "":
             return default
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -413,10 +423,12 @@ class CpuTracker:
     def sample(self) -> dict:
         with self._lock:
             if self._previous is None:
-                self._read()
+                # Keep the first reading as the baseline and take a second
+                # reading after a short interval, otherwise the first sample
+                # compares a reading with itself and reports 0.0% CPU.
+                self._previous = self._read()
                 time.sleep(0.2)
                 current = self._read()
-                self._previous = current
             else:
                 current = self._read()
                 if self._previous[0] and sum(current[0]) <= sum(self._previous[0]):
@@ -587,14 +599,15 @@ def collect_memory() -> dict:
         "swapTotalBytes": values.get("SwapTotal", 0),
         "swapUsedBytes": max(0, values.get("SwapTotal", 0) - values.get("SwapFree", 0)),
         "arcBytes": None,
-        "percent": round(safe_percent(used, total), 1),
+        "percent": round(safe_percent(used, total), 1) if total > 0 else None,
         "type": "",
         "modules": None,
     }
 
 
 def collect_uptime() -> tuple[int, str]:
-    value = as_float(read_text("/proc/uptime").split()[0] if read_text("/proc/uptime") else None)
+    parts = read_text("/proc/uptime").split()
+    value = as_float(parts[0]) if parts else None
     if value is None:
         return 0, iso_now()
     boot = datetime.fromtimestamp(time.time() - value).astimezone().isoformat(timespec="seconds")
@@ -1016,7 +1029,10 @@ def collect_datasets(pool_name: str) -> list[dict]:
     return datasets
 
 
-def enrich_pools(pools: list[dict]) -> tuple[list[dict], dict[str, dict]]:
+def enrich_pools(
+    pools: list[dict],
+    member_sink: dict[str, list[str]] | None = None,
+) -> tuple[list[dict], dict[str, dict]]:
     zpool = command_path("zpool")
     members: dict[str, dict] = {}
     if not zpool:
@@ -1035,6 +1051,11 @@ def enrich_pools(pools: list[dict]) -> tuple[list[dict], dict[str, dict]]:
             pool["action"] = action
         pool["datasets"] = collect_datasets(pool["name"])
         members.update(pool_members)
+        if member_sink is not None:
+            parsed_members = storage_scan.parse_zpool_status_members(output)
+            pool_members_raw = parsed_members.get(pool["name"])
+            if pool_members_raw:
+                member_sink[pool["name"]] = pool_members_raw
     return pools, members
 
 
@@ -1799,7 +1820,7 @@ def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dic
                 if value is not None and threshold is not None and threshold > 0 and value <= threshold:
                     status = "critical"
                     add_issue(attr_id, name, value, threshold, "critical", "可用备用空间已低于阈值")
-                elif value is not None and threshold is not None and threshold > 0 and value <= 10:
+                elif value is not None and value <= 10:
                     status = "warning"
                     add_issue(attr_id, name, value, threshold, "warning", "可用备用空间偏低")
             else:
@@ -2056,7 +2077,7 @@ def collect_services() -> list[dict]:
     services = []
     for label, unit in configured_services():
         code, output, _ = run(
-            [systemctl, "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", unit],
+            [systemctl, "show", "-p", "LoadState", "-p", "ActiveState", "-p", "SubState", "--", unit],
             timeout=3,
         )
         if code != 0:
@@ -2081,6 +2102,55 @@ def collect_services() -> list[dict]:
     return services
 
 
+def valid_docker_api_url(value: str) -> bool:
+    """Only plain HTTP(S) URLs with a host are accepted for the Docker proxy."""
+    try:
+        parsed = urlparse(str(value or ""))
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and not parsed.username
+        and not parsed.password
+        and not parsed.fragment
+        and (port is None or 0 < port <= 65535)
+    )
+
+
+def parse_docker_containers(payload) -> list[dict]:
+    """Extract minimal container rows from the Docker API without trusting items."""
+    containers = []
+    if not isinstance(payload, list):
+        return containers
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        names = item.get("Names")
+        if not isinstance(names, list):
+            names = []
+        name = next(
+            (str(value).lstrip("/") for value in names if isinstance(value, str) and value),
+            "",
+        )
+        if not name:
+            fallback = item.get("Name")
+            if isinstance(fallback, str) and fallback:
+                name = fallback.lstrip("/")
+            else:
+                raw_id = item.get("Id")
+                name = str(raw_id)[:12] if isinstance(raw_id, str) else ""
+        containers.append({
+            "name": name,
+            "state": item.get("State") if isinstance(item.get("State"), str) else "unknown",
+            "status": item.get("Status") if isinstance(item.get("Status"), str) else "",
+            "image": item.get("Image") if isinstance(item.get("Image"), str) else "",
+        })
+    containers.sort(key=lambda entry: (0 if entry.get("state") == "running" else 1, entry.get("name", "").lower()))
+    return containers
+
+
 def collect_docker() -> dict:
     """Read the container list through the optional read-only proxy."""
     api = os.environ.get("NAS_MONITOR_DOCKER_API", "").strip().rstrip("/")
@@ -2088,6 +2158,12 @@ def collect_docker() -> dict:
         return {
             "available": False,
             "error": "未配置 Docker 只读接口",
+            "containers": [],
+        }
+    if not valid_docker_api_url(api):
+        return {
+            "available": False,
+            "error": "Docker 只读接口 URL 无效（仅支持 http/https 且需包含主机名）",
             "containers": [],
         }
     try:
@@ -2114,18 +2190,7 @@ def collect_docker() -> dict:
             "error": "Docker 只读接口返回无效 JSON：" + str(exc),
             "containers": [],
         }
-    containers = []
-    if isinstance(payload, list):
-        for item in payload:
-            names = item.get("Names") or []
-            name = (names[0] if names else item.get("Name") or item.get("Id", "")[:12]).lstrip("/")
-            containers.append({
-                "name": name,
-                "state": item.get("State") or "unknown",
-                "status": item.get("Status") or "",
-                "image": item.get("Image") or "",
-            })
-    containers.sort(key=lambda item: (0 if item.get("state") == "running" else 1, item.get("name", "").lower()))
+    containers = parse_docker_containers(payload)
     return {"available": True, "error": None, "containers": containers}
 
 
@@ -2505,7 +2570,8 @@ def _recovery_confirmed(key: str, snapshot: dict) -> bool:
             return zfs_data_error_state(pool)[0] == "none"
         if field == "scan":
             scan = pool.get("scan") or {}
-            return as_int(scan.get("errors"), 0) == 0
+            errors = as_int(scan.get("errors"))
+            return errors is not None and errors == 0
         if field == "capacity":
             capacity = as_float(pool.get("capacity"))
             return capacity is not None and capacity < 85
@@ -2920,8 +2986,7 @@ class Notifier:
         clock=time.time,
     ) -> None:
         self._webhook = str(webhook_url or "").strip()
-        parsed = urlparse(self._webhook)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if not _valid_wecom_webhook(self._webhook):
             raise ValueError("invalid WeCom webhook URL")
         self._state_path = Path(state_path) if state_path else _default_state_path()
         self._repeat_seconds = max(1, int(repeat_seconds))
@@ -3264,6 +3329,7 @@ def build_snapshot(
         "version": VERSION,
         "smartReady": smart_ready,
         "smartIntervalSeconds": smart_interval,
+        "storageIntervalSeconds": as_int(fast.get("storageInterval"), DEFAULT_STORAGE_INTERVAL) or DEFAULT_STORAGE_INTERVAL,
         "freshness": freshness,
     }
 
@@ -3279,6 +3345,7 @@ def build_snapshot(
             "mdArrays": slow.get("mdArrays", []),
             "docker": slow.get("docker", {}),
             "usage": fast.get("storageUsage") or {},
+            "usageStatus": fast.get("storageStatus") or {},
         },
         "thermal": thermal,
         "power": {
@@ -3298,10 +3365,142 @@ def build_snapshot(
 # ---------------------------------------------------------------------------
 
 
+def storage_scan_command() -> list[str]:
+    """Command used to run the storage scan in an isolated child process."""
+    return [sys.executable, str(Path(__file__).resolve().with_name("storage_scan.py"))]
+
+
+def run_storage_scan(
+    payload: dict,
+    timeout: float = STORAGE_SCAN_TIMEOUT,
+) -> tuple[dict | None, str | None]:
+    """Run the local storage scan in a child process with a hard timeout.
+
+    A hung ``statvfs()`` (faulty disk, FUSE, sleeping USB device) cannot be
+    interrupted inside the collector process, so the scan is confined to a
+    killable child.  After a timeout the child is killed and waited on in a
+    daemon thread so this call never blocks the collector, even if the child
+    is stuck in an uninterruptible kernel wait.
+    """
+    try:
+        data = json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        return None, "存储扫描输入无法序列化：" + type(exc).__name__
+    try:
+        proc = subprocess.Popen(
+            storage_scan_command(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=COMMAND_ENV,
+        )
+    except OSError as exc:
+        return None, "无法启动存储扫描进程：" + str(exc)[:200]
+    try:
+        out, err = proc.communicate(input=data, timeout=max(0.5, float(timeout)))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        threading.Thread(target=proc.wait, name="homeport-storage-reap", daemon=True).start()
+        return None, "存储扫描超时（%.0f 秒），已终止子进程" % float(timeout)
+    if proc.returncode != 0:
+        detail = (err or b"").decode("utf-8", "replace").strip().replace("\n", " ")[:300]
+        return None, "存储扫描失败" + (("：" + detail) if detail else "（退出码 " + str(proc.returncode) + "）")
+    try:
+        result = json.loads((out or b"").decode("utf-8", "replace"))
+    except ValueError as exc:
+        return None, "存储扫描输出无效 JSON：" + str(exc)[:120]
+    if not isinstance(result, dict):
+        return None, "存储扫描输出格式无效"
+    return result, None
+
+
+class StorageScanState:
+    """Keep the last valid storage usage and an explicit scan status."""
+
+    def __init__(
+        self,
+        interval: int = DEFAULT_STORAGE_INTERVAL,
+        timeout: float = STORAGE_SCAN_TIMEOUT,
+    ) -> None:
+        self.interval = max(10, int(interval))
+        self.timeout = max(1.0, float(timeout))
+        self._lock = threading.Lock()
+        self._usage: dict = {}
+        self._status = "warming"
+        self._error: str | None = None
+        self._last_success_at: float | None = None
+        self._last_attempt_at: float | None = None
+        self._inflight = False
+
+    def due(self, now: float) -> bool:
+        with self._lock:
+            if self._inflight:
+                return False
+            if self._last_attempt_at is None:
+                return True
+            return now - self._last_attempt_at >= self.interval
+
+    def begin(self, now: float) -> None:
+        with self._lock:
+            self._inflight = True
+            self._last_attempt_at = now
+
+    def finish(self, usage: dict | None, error: str | None, now: float) -> None:
+        with self._lock:
+            self._inflight = False
+            self._last_attempt_at = now
+            if error is None and isinstance(usage, dict):
+                self._usage = usage
+                self._status = "ok"
+                self._error = None
+                self._last_success_at = now
+            else:
+                # Keep the last valid usage; only update the status.
+                self._status = "error"
+                self._error = str(error or "未知错误")[:300]
+
+    def snapshot(self, now: float | None = None) -> tuple[dict, dict]:
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            last_success = self._last_success_at
+            max_age = self.interval * 3
+            stale = (
+                self._status != "ok"
+                or last_success is None
+                or now - last_success > max_age
+            )
+            status = {
+                "status": self._status,
+                "stale": stale,
+                "error": self._error,
+                "lastSuccessAt": iso_at(last_success) if last_success else None,
+                "lastAttemptAt": iso_at(self._last_attempt_at) if self._last_attempt_at else None,
+                "refreshSeconds": self.interval,
+                "maxAgeSeconds": max_age,
+                "ageSeconds": round(max(0.0, now - last_success), 1) if last_success else None,
+            }
+            return dict(self._usage), status
+
+
 class Collector:
-    def __init__(self, interval: int = DEFAULT_INTERVAL, smart_interval: int = DEFAULT_SMART_INTERVAL) -> None:
+    def __init__(
+        self,
+        interval: int = DEFAULT_INTERVAL,
+        smart_interval: int = DEFAULT_SMART_INTERVAL,
+        storage_interval: int = DEFAULT_STORAGE_INTERVAL,
+    ) -> None:
         self.interval = max(2, int(interval))
         self.smart_interval = max(10, int(smart_interval))
+        self._storage = StorageScanState(storage_interval)
         self._lock = threading.Lock()
         self._history_lock = threading.Lock()
         self._slow_lock = threading.Lock()
@@ -3323,6 +3522,7 @@ class Collector:
         self._fast_at = 0.0
         self._slow_inflight = False
         self._slow_thread: threading.Thread | None = None
+        self._storage_thread: threading.Thread | None = None
         self._slow_ms: int | None = None
         self._fast: dict | None = None
         self._fast_ms = 0
@@ -3344,9 +3544,9 @@ class Collector:
         self._stop.set()
         if self._notifier is not None:
             self._notifier.stop()
-        thread = self._slow_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
+        for thread in (self._slow_thread, self._storage_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=3.0)
 
     def get_snapshot(self, timeout: float = 3.5) -> dict | None:
         # The first fast snapshot is enough to render CPU/memory/network. Do
@@ -3416,11 +3616,6 @@ class Collector:
         gpu = collect_gpu()
         network = self._network_tracker.sample()
         arc = self._arc_hit_tracker.sample(collect_arc())
-        try:
-            storage_usage = storage_scan.scan_storage()
-        except Exception as exc:  # storage summary must not take down the collector
-            storage_usage = {"totalBytes": 0, "usedBytes": 0, "freeBytes": 0, "usedPercent": None, "objects": [],
-                             "diagnostics": [{"code": "scan-failed", "detail": str(exc)}]}
         pools = collect_pools_fast()
         io_rates = self._pool_io_tracker.sample([pool.get("name") for pool in pools])
         for pool in pools:
@@ -3450,14 +3645,93 @@ class Collector:
             "cpuPowerWatts": cpu_power,
             "network": network,
             "arc": arc,
-            "storageUsage": storage_usage,
             "pools": pools,
             "interval": self.interval,
             "smartInterval": self.smart_interval,
+            "storageInterval": self._storage.interval,
         }
 
+    def _attach_storage(self, fast: dict) -> dict:
+        data = dict(fast)
+        usage, status = self._storage.snapshot()
+        data["storageUsage"] = usage
+        data["storageStatus"] = status
+        return data
+
+    @staticmethod
+    def _storage_payload(fast: dict, slow: dict) -> dict:
+        pools = []
+        for pool in fast.get("pools") or []:
+            if not isinstance(pool, dict):
+                continue
+            pools.append({
+                "name": pool.get("name"),
+                "sizeBytes": pool.get("sizeBytes"),
+                "allocBytes": pool.get("allocBytes"),
+                "freeBytes": pool.get("freeBytes"),
+                "health": pool.get("health"),
+            })
+        return {
+            "zfsPools": pools,
+            "zfsMembers": slow.get("zfsMembers") or {},
+            "zfsDatasetUsage": slow.get("zfsDatasetUsage") or {},
+        }
+
+    def _republish_with_storage(self) -> None:
+        with self._slow_lock:
+            latest = self._fast
+            if latest is None:
+                return
+            fast_at = self._fast_at
+            fast_ms = self._fast_ms
+            slow = dict(self._slow)
+            slow_ms = self._slow_ms
+        try:
+            fast = self._attach_storage(latest)
+            self._publish(
+                fast,
+                self._merge_slow(slow, fast),
+                fast_ms,
+                slow_ms=slow_ms,
+                fast_at=fast_at,
+            )
+        except Exception as exc:
+            print("[collector] storage publish error:", exc, flush=True)
+
+    def _storage_worker(self, payload: dict) -> None:
+        try:
+            usage, error = run_storage_scan(payload, self._storage.timeout)
+        except Exception as exc:
+            usage, error = None, type(exc).__name__ + ": " + str(exc)
+        self._storage.finish(usage, error, time.time())
+        self._republish_with_storage()
+
     def _collect_slow(self, fast: dict, previous_disks: list[dict]) -> dict:
-        pools, members = enrich_pools(fast.get("pools", []))
+        # Copy the fast pool dicts: enrich_pools() mutates its input and the
+        # fast snapshot may still be read by the publishing thread.
+        zfs_members: dict[str, list[str]] = {}
+        pools, members = enrich_pools(
+            [dict(item) for item in (fast.get("pools") or []) if isinstance(item, dict)],
+            member_sink=zfs_members,
+        )
+        zfs_dataset_usage: dict[str, dict] = {}
+        for pool in pools:
+            root = None
+            for dataset in pool.get("datasets") or []:
+                if not isinstance(dataset, dict):
+                    continue
+                name = str(dataset.get("name") or "")
+                depth = name.count("/")
+                if root is None or depth < root[0]:
+                    root = (depth, dataset)
+            if root is not None:
+                dataset = root[1]
+                zfs_dataset_usage[str(pool.get("name"))] = {
+                    "rootDataset": dataset.get("name"),
+                    "usedBytes": dataset.get("usedBytes"),
+                    "availableBytes": dataset.get("availBytes"),
+                    "depth": root[0],
+                }
         disks = collect_disks(members, previous_disks, self.slow_budget)
         services = collect_services()
         md_arrays = collect_mdraid()
@@ -3475,6 +3749,8 @@ class Collector:
             "docker": docker,
             "system": identity,
             "ups": ups,
+            "zfsMembers": zfs_members,
+            "zfsDatasetUsage": zfs_dataset_usage,
             "completed": True,
         }
 
@@ -3509,9 +3785,10 @@ class Collector:
                 self._slow_inflight = False
         if slow is not None and latest is not None:
             try:
+                fast = self._attach_storage(latest)
                 self._publish(
-                    latest,
-                    self._merge_slow(slow, latest),
+                    fast,
+                    self._merge_slow(slow, fast),
                     latest_ms,
                     slow_ms=duration,
                     fast_at=latest_fast_at,
@@ -3548,6 +3825,13 @@ class Collector:
                     if start_slow:
                         self._slow_inflight = True
                     slow_ms = self._slow_ms
+                    slow_attempted = self._slow_attempt_at > 0
+                # Storage scanning runs in its own killable child process on a
+                # ~30s cycle; never in the 5s fast path.
+                fast = self._attach_storage(fast)
+                start_storage = slow_attempted and self._storage.due(now)
+                if start_storage:
+                    self._storage.begin(now)
                 # Publish fast data immediately; cached SMART/ZFS is merged in.
                 slow = self._merge_slow(slow, fast)
                 self._publish(fast, slow, fast_ms, slow_ms=slow_ms, fast_at=now)
@@ -3555,6 +3839,14 @@ class Collector:
                     thread = threading.Thread(target=self._slow_worker, args=(fast,), name="homeport-slow", daemon=True)
                     self._slow_thread = thread
                     thread.start()
+                if start_storage:
+                    try:
+                        payload = self._storage_payload(fast, slow)
+                        thread = threading.Thread(target=self._storage_worker, args=(payload,), name="homeport-storage", daemon=True)
+                        self._storage_thread = thread
+                        thread.start()
+                    except Exception as exc:
+                        self._storage.finish(None, type(exc).__name__ + ": " + str(exc), time.time())
             except Exception as exc:  # keep the collector alive no matter what
                 print("[collector] error:", exc, flush=True)
             elapsed = time.monotonic() - started
@@ -3652,6 +3944,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if "\x00" in path:
+            self._send(400, b"Bad request", "text/plain; charset=utf-8")
+            return
         if path == "/api/status":
             snapshot = self.server.collector.get_snapshot(3.5)
             if snapshot is None:
@@ -3725,6 +4020,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8090, help="listen port (default: 8090)")
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="fast sampling interval in seconds")
     parser.add_argument("--smart-interval", type=int, default=DEFAULT_SMART_INTERVAL, help="SMART/ZFS detail refresh interval in seconds")
+    parser.add_argument("--storage-interval", type=int, default=DEFAULT_STORAGE_INTERVAL, help="storage scan refresh interval in seconds")
     parser.add_argument("--max-clients", type=int, default=MAX_CLIENTS, help="maximum concurrent HTTP clients")
     parser.add_argument("--test-notify", action="store_true", help="send a WeCom test message and exit")
     args = parser.parse_args()
@@ -3743,7 +4039,11 @@ def main() -> None:
         print("企业微信推送测试成功。" if ok else "企业微信推送测试失败。")
         raise SystemExit(0 if ok else 1)
 
-    collector = Collector(interval=args.interval, smart_interval=args.smart_interval)
+    collector = Collector(
+        interval=args.interval,
+        smart_interval=args.smart_interval,
+        storage_interval=args.storage_interval,
+    )
     collector.start()
     server = MonitorHTTPServer((args.host, args.port), MonitorHandler, collector, args.max_clients)
 
@@ -3757,7 +4057,7 @@ def main() -> None:
     print("HOMEPORT NAS Monitor %s" % VERSION, flush=True)
     print("  dashboard: http://%s:%d/" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, args.port), flush=True)
     print("  api:       http://%s:%d/api/status" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, args.port), flush=True)
-    print("  interval:  %ss fast / %ss SMART" % (args.interval, args.smart_interval), flush=True)
+    print("  interval:  %ss fast / %ss SMART / %ss storage" % (args.interval, args.smart_interval, args.storage_interval), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

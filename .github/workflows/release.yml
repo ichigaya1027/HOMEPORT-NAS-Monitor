@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n install.sh
-          python3 -m py_compile server/nas_monitor.py server/docker_proxy.py
+          python3 -m py_compile server/nas_monitor.py server/docker_proxy.py server/storage_scan.py
           node --check assets/app.js
           node --check assets/demo-data.js
 

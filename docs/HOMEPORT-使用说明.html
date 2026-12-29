@@ -492,7 +492,7 @@ body {
 </tr>
 <tr>
 <td>存储空间汇总</td>
-<td><code>/proc/self/mountinfo</code> + <code>statvfs</code> + <code>zpool list</code> + <code>zfs list</code> + <code>/sys/class/block</code>；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计；总量为 <code>used + available</code>，不含文件系统保留空间</td>
+<td><code>/proc/self/mountinfo</code> + <code>statvfs</code> + <code>zpool list</code> + <code>zfs list</code> + <code>/sys/class/block</code>；每 30 秒在独立可终止子进程中扫描（<code>statvfs()</code> 阻塞不会拖住 5 秒快采链路），ZFS 命令结果复用后台采集缓存；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计；总量为 <code>used + available</code>，不含文件系统保留空间；ZFS 无根数据集容量时不回退到 zpool 物理容量，扫描状态见 <code>storage.usageStatus</code></td>
 </tr>
 <tr>
 <td>硬盘列表</td>
@@ -876,7 +876,8 @@ getfacl -p /run/docker.sock
   --host 0.0.0.0 \
   --port 8090 \
   --interval 5 \
-  --smart-interval 30
+  --smart-interval 30 \
+  --storage-interval 30
 </code></pre>
 <table>
 <thead>
@@ -906,6 +907,11 @@ getfacl -p /run/docker.sock
 <td><code>--smart-interval</code></td>
 <td><code>30</code></td>
 <td>SMART/ZFS 详情/服务刷新秒数</td>
+</tr>
+<tr>
+<td><code>--storage-interval</code></td>
+<td><code>30</code></td>
+<td>通用存储空间扫描刷新秒数（独立子进程，不与快采链路耦合）</td>
 </tr>
 <tr>
 <td><code>--max-clients</code></td>

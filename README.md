@@ -371,7 +371,8 @@ sudo python3 server/nas_monitor.py \
   --host 0.0.0.0 \
   --port 8090 \
   --interval 5 \
-  --smart-interval 30
+  --smart-interval 30 \
+  --storage-interval 30
 ```
 
 | 参数 | 默认 | 说明 |
@@ -380,6 +381,7 @@ sudo python3 server/nas_monitor.py \
 | `--port` | `8090` | 监听端口 |
 | `--interval` | `5` | 快速指标（CPU / 内存 / 温度 / 网络）刷新秒数 |
 | `--smart-interval` | `30` | SMART / ZFS 数据集 / 服务等慢指标刷新秒数 |
+| `--storage-interval` | `30` | 通用存储空间扫描刷新秒数（在独立子进程中执行，不占用快采链路） |
 | `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
 | `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom-webhook`） |
 
@@ -441,8 +443,8 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | ZFS Scrub / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
-| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`（独立模块 `server/storage_scan.py`，按最终逻辑文件系统身份去重，系统根/引导分区不计；沿 MD / LVM 依赖追踪底层设备；总量为 `used + available`，ZFS 用根数据集口径，与 `df` / fnOS 一致） |
-| 存储空间排除/去重详情 | `storage.usage.objects`（逐项逻辑容量、类型、挂载点与 `layers` 容器层）、`excluded`（系统分区与已被上层覆盖的 MD / LVM / 成员盘）、`duplicates`（同一文件系统的多次挂载、Btrfs 多设备 / 子卷）、`diagnostics`（无法可靠识别的对象、用途未知的 MD、容量读取失败） |
+| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`（独立模块 `server/storage_scan.py`，每 30 秒在可终止的子进程中扫描且不占用 5 秒快采链路，避免异常挂载点的 `statvfs()` 阻塞采集；ZFS 命令结果复用快采与慢采缓存；按最终逻辑文件系统身份去重，系统根/引导分区不计；沿 MD / LVM 依赖追踪底层设备；总量为 `used + available`，ZFS 只用根数据集口径，与 `df` / fnOS 一致） |
+| 存储空间排除/去重详情 | `storage.usage.objects`（逐项逻辑容量、类型、挂载点与 `layers` 容器层）、`excluded`（系统分区与已被上层覆盖的 MD / LVM / 成员盘）、`duplicates`（同一文件系统的多次挂载、Btrfs 多设备 / 子卷）、`diagnostics`（无法可靠识别的对象、用途未知的 MD、容量读取失败）；`storage.usageStatus` 给出 `ok` / `error` / `warming`、上次成功时间与错误信息，扫描失败时保留上一次有效数据 |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |

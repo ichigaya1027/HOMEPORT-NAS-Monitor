@@ -109,12 +109,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
         minimal = []
         if isinstance(data, list):
             for item in data:
-                names = item.get("Names") or []
+                if not isinstance(item, dict):
+                    continue
+                names = item.get("Names")
+                if not isinstance(names, list):
+                    names = []
+                names = [name for name in names if isinstance(name, str)]
                 minimal.append({
                     "Names": names,
-                    "State": item.get("State"),
-                    "Status": item.get("Status"),
-                    "Image": item.get("Image"),
+                    "State": item.get("State") if isinstance(item.get("State"), str) else None,
+                    "Status": item.get("Status") if isinstance(item.get("Status"), str) else None,
+                    "Image": item.get("Image") if isinstance(item.get("Image"), str) else None,
                 })
         self._json(200, minimal)
 

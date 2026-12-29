@@ -11,18 +11,22 @@ filesystem or ZFS pool.  It is intentionally conservative:
   is still counted;
 * Btrfs subvolumes, bind mounts, LVM/MD views and duplicate mounts share one
   filesystem identity and are counted once;
-* ZFS is counted from ``zpool list`` (logical usable pool capacity) and ZFS
-  mounts/datasets are not added again; raw ZFS member partitions are not
-  mounted filesystems and are therefore never counted either;
+* ZFS capacity comes from the root dataset's ``used + available``; ``zpool
+  list`` is only used to discover pools and their health.  Its physical pool
+  size includes parity for RAIDZ and is never reported as usable capacity;
+  ZFS mounts/datasets are not added again and raw ZFS member partitions are
+  not mounted filesystems, so they are never counted either;
 * unknown or unreliable objects are skipped with a diagnostic entry.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 # Filesystem types that represent real, local, capacity-bearing storage.
@@ -288,20 +292,32 @@ def discover_zfs_members() -> tuple[dict[str, list[str]], str | None]:
     return parse_zpool_status_members(output), None
 
 
-def discover_zfs_pools() -> list[dict]:
-    """Return ZFS pools with logical capacity fields, or [] when unavailable.
+def discover_zfs_pools(diagnostics: list[dict] | None = None) -> list[dict]:
+    """Return ZFS pools from ``zpool list``, or [] when unavailable.
 
-    ``zpool list`` reports logical usable capacity for RAIDZ/mirror vdevs, so
-    the result does not double count the same data across redundant disks.
+    ``zpool list`` is used for pool discovery and health only.  For RAIDZ the
+    reported size is physical capacity including parity, so it must not be
+    presented as usable filesystem capacity; callers use ``zfs list`` root
+    dataset usage for that.
     """
     zpool = _command("zpool")
     if not zpool:
+        if diagnostics is not None:
+            diagnostics.append({
+                "code": "zfs-command-missing",
+                "detail": "找不到 zpool 命令，无法发现 ZFS 池",
+            })
         return []
-    code, output, _ = _run(
+    code, output, error = _run(
         [zpool, "list", "-Hp", "-o", "name,size,alloc,free,health"],
         timeout=4,
     )
     if code != 0:
+        if diagnostics is not None:
+            diagnostics.append({
+                "code": "zfs-pools-unavailable",
+                "detail": "zpool list 执行失败：" + (error or output or "未知错误").strip()[:200],
+            })
         return []
     pools: list[dict] = []
     for line in output.splitlines():
@@ -318,7 +334,10 @@ def discover_zfs_pools() -> list[dict]:
     return pools
 
 
-def discover_zfs_dataset_usage(pool_names: list[str] | None = None) -> dict[str, dict]:
+def discover_zfs_dataset_usage(
+    pool_names: list[str] | None = None,
+    diagnostics: list[dict] | None = None,
+) -> dict[str, dict]:
     """Read root dataset used/avail per pool for user-usable capacity.
 
     ``zpool list size`` includes pool-level slop/reserve that users cannot
@@ -326,20 +345,35 @@ def discover_zfs_dataset_usage(pool_names: list[str] | None = None) -> dict[str,
     and matches what ``df`` / fnOS report.  Only the pool's root dataset
     (depth 0) is needed; child datasets all share the same pool capacity.
     """
+    if not pool_names:
+        # No pools means nothing to ask ZFS about; avoid spawning `zfs list`.
+        return {}
     zfs = _command("zfs")
     if not zfs:
+        if diagnostics is not None:
+            diagnostics.append({
+                "code": "zfs-command-missing",
+                "detail": "找不到 zfs 命令，无法读取 ZFS 根数据集容量",
+            })
         return {}
     args = [zfs, "list", "-Hp", "-o", "name,used,avail", "-t", "filesystem"]
     if pool_names:
         args.extend(["-r", *pool_names])
     else:
         args.extend(["-d", "0"])
-    code, output, _ = _run(args, timeout=4)
+    code, output, error = _run(args, timeout=4)
     if code != 0:
+        if diagnostics is not None:
+            diagnostics.append({
+                "code": "zfs-dataset-usage-unavailable",
+                "detail": "zfs list 执行失败：" + (error or output or "未知错误").strip()[:200],
+            })
         return {}
     usage: dict[str, dict] = {}
     for line in output.splitlines():
-        parts = line.split()
+        parts = line.split("\t")
+        if len(parts) < 3:
+            parts = line.split()
         if len(parts) < 3:
             continue
         name = parts[0]
@@ -372,9 +406,13 @@ def _major_minor_to_device(topology: dict | None) -> dict[str, str]:
     return result
 
 
-def _mount_device_name(mount: dict, topology: dict | None) -> str | None:
+def _mount_device_name(
+    mount: dict,
+    topology: dict | None,
+    major_minor_index: dict[str, str] | None = None,
+) -> str | None:
     major_minor = str(mount.get("majorMinor") or "")
-    index = _major_minor_to_device(topology)
+    index = major_minor_index if major_minor_index is not None else _major_minor_to_device(topology)
     if major_minor and major_minor in index:
         return index[major_minor]
     source = str(mount.get("source") or "")
@@ -388,12 +426,16 @@ def _mount_device_name(mount: dict, topology: dict | None) -> str | None:
     return name if name in _topology_devices(topology) else None
 
 
-def _btrfs_fsid_for_mount(mount: dict, topology: dict | None) -> tuple[str | None, str | None]:
+def _btrfs_fsid_for_mount(
+    mount: dict,
+    topology: dict | None,
+    major_minor_index: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
     fsids = (topology or {}).get("btrfsFsid") or {}
     if not isinstance(fsids, dict) or not fsids:
         return None, None
     devices = _topology_devices(topology)
-    device_name = _mount_device_name(mount, topology)
+    device_name = _mount_device_name(mount, topology, major_minor_index)
     candidates: list[str] = []
     if device_name:
         candidates.append(device_name)
@@ -427,14 +469,16 @@ def _fsid_device_names(topology: dict | None, fsid: str) -> list[str]:
 def filesystem_identity(
     mount: dict,
     topology: dict | None = None,
+    major_minor_index: dict[str, str] | None = None,
 ) -> tuple[tuple[str, str], dict] | None:
     """Return a stable identity key and metadata for one mount record.
 
     ``major:minor`` + filesystem type identifies the same mounted filesystem
     even when it appears under several bind paths.  Btrfs subvolume mounts may
     expose different anonymous device numbers for the same filesystem, so a
-    Btrfs filesystem is keyed by its source device instead; this is required
-    to count a Btrfs filesystem with several subvolumes only once.
+    Btrfs filesystem is keyed by its fsid (or its source device when sysfs
+    does not expose an fsid); this is required to count a Btrfs filesystem
+    with several subvolumes or devices only once.
     """
     fs_type = str(mount.get("fsType") or "")
     major_minor = str(mount.get("majorMinor") or "")
@@ -443,7 +487,7 @@ def filesystem_identity(
         return None
     fsid, device_name = (None, None)
     if fs_type == "btrfs":
-        fsid, device_name = _btrfs_fsid_for_mount(mount, topology)
+        fsid, device_name = _btrfs_fsid_for_mount(mount, topology, major_minor_index)
     if fs_type == "btrfs" and fsid:
         key = ("btrfs", "fsid:" + fsid)
         metadata = {
@@ -471,11 +515,14 @@ def filesystem_identity(
 def _system_identity_keys(
     mounts: list[dict],
     topology: dict | None = None,
+    major_minor_index: dict[str, str] | None = None,
+    identities: list | None = None,
 ) -> set[tuple[str, str]]:
     keys: set[tuple[str, str]] = set()
-    for mount in mounts:
+    if identities is None:
+        identities = [filesystem_identity(mount, topology, major_minor_index) for mount in mounts]
+    for mount, identity in zip(mounts, identities):
         if mount.get("mountPoint") in SYSTEM_MOUNT_TARGETS and mount.get("fsType") != "zfs":
-            identity = filesystem_identity(mount, topology)
             if identity:
                 keys.add(identity[0])
     return keys
@@ -511,6 +558,7 @@ def _resolve_member_device(
     member: str,
     topology: dict | None,
     devices: dict[str, dict],
+    major_minor_index: dict[str, str] | None = None,
 ) -> str:
     """Map a zpool member path (including by-partuuid) to a sysfs device name."""
     raw = str(member or "").strip()
@@ -519,7 +567,7 @@ def _resolve_member_device(
     name = raw.rsplit("/", 1)[-1]
     if name in devices:
         return name
-    index = _major_minor_to_device(topology)
+    index = major_minor_index if major_minor_index is not None else _major_minor_to_device(topology)
     if raw.startswith("/dev/"):
         try:
             resolved = os.path.realpath(raw)
@@ -600,10 +648,17 @@ def build_storage_usage(
     duplicates: list[dict] = []
     objects: list[dict] = []
     devices = _topology_devices(topology)
+    major_minor_index = _major_minor_to_device(topology)
+    identities = [
+        filesystem_identity(mount, topology, major_minor_index)
+        for mount in mounts
+    ]
     covered_devices: set[str] = set()
     system_devices: set[str] = set()
 
-    system_keys = _system_identity_keys(mounts, topology)
+    system_keys = _system_identity_keys(
+        mounts, topology, major_minor_index, identities=identities
+    )
 
     # ZFS datasets all share the pool capacity; count the pool only.
     zfs_mounts_by_pool: dict[str, list[dict]] = {}
@@ -625,6 +680,7 @@ def build_storage_usage(
         for pool_name, pool_mounts in zfs_mounts_by_pool.items()
         if any(mount.get("mountPoint") in SYSTEM_MOUNT_TARGETS for mount in pool_mounts)
     }
+    counted_zfs_pools: set[str] = set()
 
     for pool in zfs_pools or []:
         if not isinstance(pool, dict):
@@ -645,8 +701,15 @@ def build_storage_usage(
             })
             continue
 
-        pool_size = _to_int(pool.get("sizeBytes"))
-        used = _to_int(pool.get("allocBytes"))
+        health = str(pool.get("health") or "").upper()
+        if health and health not in ZFS_HEALTHY_STATES:
+            diagnostics.append({
+                "code": "zfs-unhealthy",
+                "detail": "ZFS 池状态为 " + health + "，容量不可靠，已跳过",
+                "name": name,
+            })
+            continue
+
         dataset = (zfs_dataset_usage or {}).get(name) or {}
         dataset_used = _to_int(dataset.get("usedBytes"))
         dataset_available = _to_int(dataset.get("availableBytes"))
@@ -656,20 +719,11 @@ def build_storage_usage(
             used = dataset_used
             available = dataset_available
         else:
-            # Fallback: zpool size minus the 1/32 slop reserve.  zpool free
-            # still includes unreachable reserve, so derive usable free from
-            # size minus alloc minus slop.
-            total = pool_size
-            available = _to_int(pool.get("freeBytes"))
-            if pool_size is not None and used is not None:
-                slop = pool_size // 32
-                total = max(pool_size - slop, used)
-                available = max(total - used, 0)
-        health = str(pool.get("health") or "").upper()
-        if health and health not in ZFS_HEALTHY_STATES:
+            # Never fall back to `zpool list` size: for RAIDZ that includes
+            # parity and is physical capacity, not usable filesystem capacity.
             diagnostics.append({
-                "code": "zfs-unhealthy",
-                "detail": "ZFS 池状态为 " + health + "，容量不可靠，已跳过",
+                "code": "zfs-dataset-usage-unavailable",
+                "detail": "无法读取 ZFS 根数据集容量，未计入；不采用 zpool 物理容量估算（RAIDZ 会包含校验空间）",
                 "name": name,
             })
             continue
@@ -695,6 +749,7 @@ def build_storage_usage(
             source="zpool:" + name,
             layers=["ZFS"],
         ))
+        counted_zfs_pools.add(name)
 
     known_pools = {str(pool.get("name")) for pool in (zfs_pools or []) if isinstance(pool, dict)}
     for pool_name, pool_mounts in zfs_mounts_by_pool.items():
@@ -708,7 +763,7 @@ def build_storage_usage(
         })
 
     groups: dict[tuple[str, str], list[dict]] = {}
-    for mount in mounts:
+    for mount, identity in zip(mounts, identities):
         fs_type = str(mount.get("fsType") or "")
         if fs_type == "zfs" or fs_type in PSEUDO_FILESYSTEMS:
             continue
@@ -738,7 +793,6 @@ def build_storage_usage(
                 "source": source,
             })
             continue
-        identity = filesystem_identity(mount, topology)
         if identity is None:
             diagnostics.append({
                 "code": "identity-missing",
@@ -748,7 +802,7 @@ def build_storage_usage(
             })
             continue
         key = identity[0]
-        device_name = _mount_device_name(mount, topology)
+        device_name = _mount_device_name(mount, topology, major_minor_index)
         chain = _dependency_chain(device_name, devices)
         identity_fsid = str(identity[1].get("fsid") or "")
         for name in chain:
@@ -769,22 +823,20 @@ def build_storage_usage(
         groups.setdefault(key, []).append(mount)
 
     # Report each excluded system filesystem once with all of its mount points.
-    reported_system_keys: set[tuple[str, str]] = set()
-    for mount in mounts:
-        if mount.get("fsType") == "zfs":
-            continue
-        identity = filesystem_identity(mount, topology)
-        if not identity or identity[0] not in system_keys:
+    system_targets: dict[tuple[str, str], list[str]] = {}
+    system_first: dict[tuple[str, str], dict] = {}
+    for mount, identity in zip(mounts, identities):
+        if mount.get("fsType") == "zfs" or not identity:
             continue
         key = identity[0]
-        if key in reported_system_keys:
+        if key not in system_keys:
             continue
-        reported_system_keys.add(key)
-        targets = sorted({
-            str(item.get("mountPoint")) for item in mounts
-            if filesystem_identity(item, topology) and filesystem_identity(item, topology)[0] == key
-        })
-        device_name = _mount_device_name(mount, topology)
+        if mount.get("mountPoint"):
+            system_targets.setdefault(key, []).append(str(mount.get("mountPoint")))
+        system_first.setdefault(key, mount)
+    for key, first_mount in system_first.items():
+        targets = sorted(set(system_targets.get(key) or []))
+        device_name = _mount_device_name(first_mount, topology, major_minor_index)
         chain = _dependency_chain(device_name, devices)
         for name in chain:
             if name in devices:
@@ -792,9 +844,9 @@ def build_storage_usage(
         excluded.append({
             "kind": "filesystem",
             "name": device_name,
-            "fsType": mount.get("fsType"),
-            "majorMinor": mount.get("majorMinor"),
-            "source": mount.get("source"),
+            "fsType": first_mount.get("fsType"),
+            "majorMinor": first_mount.get("majorMinor"),
+            "source": first_mount.get("source"),
             "targets": targets,
             "devices": chain,
             "reason": "system-filesystem",
@@ -855,7 +907,7 @@ def build_storage_usage(
         free_blocks = int(getattr(chosen_stat, "f_bfree", 0) or 0)
         available_blocks = int(getattr(chosen_stat, "f_bavail", 0) or 0)
         raw_total = total_blocks * block_size
-        used = (total_blocks - free_blocks) * block_size
+        used = max(0, total_blocks - free_blocks) * block_size
         available = available_blocks * block_size
         # Total is the user-usable capacity: root-only reserved blocks
         # (f_bfree - f_bavail) are excluded, so used + available == total.
@@ -869,10 +921,10 @@ def build_storage_usage(
             })
             continue
 
-        identity = filesystem_identity(group_mounts[0], topology)
+        identity = filesystem_identity(group_mounts[0], topology, major_minor_index)
         source = next((str(item.get("source")) for item in group_mounts if item.get("source")), None)
         device_name = next(
-            (name for name in (_mount_device_name(item, topology) for item in group_mounts) if name),
+            (name for name in (_mount_device_name(item, topology, major_minor_index) for item in group_mounts) if name),
             None,
         )
         chain = _dependency_chain(device_name, devices)
@@ -933,9 +985,20 @@ def build_storage_usage(
         name = str(pool.get("name") or "").strip()
         if not name:
             continue
+        if name in system_zfs_pools:
+            member_reason = "system-filesystem"
+            member_detail = "系统 ZFS 池成员随系统池排除，不单独计入存储空间"
+        elif name in counted_zfs_pools:
+            member_reason = "covered-by-zfs-pool"
+            member_detail = "ZFS 池成员设备已由池容量代表，不重复累加"
+        else:
+            # The pool was skipped (unhealthy / no dataset usage); its members
+            # are not represented by any counted capacity.  The pool-level
+            # diagnostic already explains why.
+            continue
         members = _zfs_pool_members(name, topology, zfs_members)
         for member in members:
-            resolved = _resolve_member_device(member, topology, devices)
+            resolved = _resolve_member_device(member, topology, devices, major_minor_index)
             if resolved in exclusions or resolved in covered_devices:
                 continue
             exclusions[resolved] = {
@@ -945,8 +1008,8 @@ def build_storage_usage(
                 "deviceType": (devices.get(resolved) or {}).get("kind") or "zfs-member",
                 "mounts": [],
                 "pool": name,
-                "reason": "covered-by-zfs-pool",
-                "detail": "ZFS 池成员设备已由池容量代表，不重复累加",
+                "reason": member_reason,
+                "detail": member_detail,
             }
 
     excluded.extend(sorted(exclusions.values(), key=lambda item: str(item.get("name"))))
@@ -956,7 +1019,7 @@ def build_storage_usage(
     # be traced to an MD array, do not guess its purpose or capacity; leave a
     # diagnostic for later system-disk identification work.
     mounted_devices: set[str] = set()
-    for mount in mounts:
+    for mount, identity in zip(mounts, identities):
         fs_type = str(mount.get("fsType") or "")
         if (
             fs_type == "zfs"
@@ -965,9 +1028,9 @@ def build_storage_usage(
             or fs_type not in LOCAL_STORAGE_FILESYSTEMS
         ):
             continue
-        if filesystem_identity(mount, topology) is None:
+        if identity is None:
             continue
-        device_name = _mount_device_name(mount, topology)
+        device_name = _mount_device_name(mount, topology, major_minor_index)
         if not device_name:
             continue
         for name in _dependency_chain(device_name, devices):
@@ -1006,11 +1069,18 @@ def build_storage_usage(
 def scan_storage(
     *,
     zfs_pools: list[dict] | None = None,
+    zfs_members: dict[str, list[str]] | None = None,
+    zfs_dataset_usage: dict[str, dict] | None = None,
     mountinfo_text: str | None = None,
     statfs=None,
     topology: dict | None = None,
 ) -> dict:
-    """Scan mounted local storage and ZFS pools into one aggregate model."""
+    """Scan mounted local storage and ZFS pools into one aggregate model.
+
+    ZFS inputs can be supplied by the collector so this module does not need
+    to repeat its ``zpool`` / ``zfs`` commands.  When omitted they are
+    discovered here for direct/library use.
+    """
     diagnostics: list[dict] = []
     if mountinfo_text is None:
         try:
@@ -1022,18 +1092,25 @@ def scan_storage(
                 "detail": "无法读取 /proc/self/mountinfo：" + str(exc),
             })
     if zfs_pools is None:
-        zfs_pools = discover_zfs_pools()
+        zfs_pools = discover_zfs_pools(diagnostics)
     if topology is None:
         topology = discover_device_topology()
-    zfs_members: dict[str, list[str]] = {}
-    if zfs_pools:
-        zfs_members, zfs_error = discover_zfs_members()
-        if zfs_error:
-            diagnostics.append({
-                "code": "zfs-members-unavailable",
-                "detail": "无法读取 ZFS 成员设备：" + zfs_error,
-            })
-    zfs_dataset_usage = discover_zfs_dataset_usage()
+    if zfs_members is None:
+        zfs_members = {}
+        if zfs_pools:
+            zfs_members, zfs_error = discover_zfs_members()
+            if zfs_error:
+                diagnostics.append({
+                    "code": "zfs-members-unavailable",
+                    "detail": "无法读取 ZFS 成员设备：" + zfs_error,
+                })
+    if zfs_dataset_usage is None:
+        pool_names = [
+            str(pool.get("name"))
+            for pool in zfs_pools
+            if isinstance(pool, dict) and pool.get("name")
+        ]
+        zfs_dataset_usage = discover_zfs_dataset_usage(pool_names, diagnostics)
     return build_storage_usage(
         parse_mountinfo(mountinfo_text),
         zfs_pools,
@@ -1043,3 +1120,63 @@ def scan_storage(
         topology=topology,
         zfs_members=zfs_members,
     )
+
+
+def scan_local_storage(
+    zfs_pools: list[dict] | None = None,
+    zfs_members: dict[str, list[str]] | None = None,
+    zfs_dataset_usage: dict[str, dict] | None = None,
+    *,
+    mountinfo_text: str | None = None,
+    statfs=None,
+    topology: dict | None = None,
+) -> dict:
+    """Run only local (mountinfo / sysfs / statvfs) work.
+
+    This entry point never spawns ``zpool`` or ``zfs``; the collector runs it
+    in a killable child process so a hung statvfs() cannot block fast samples.
+    """
+    diagnostics: list[dict] = []
+    if mountinfo_text is None:
+        try:
+            mountinfo_text = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            mountinfo_text = ""
+            diagnostics.append({
+                "code": "mountinfo-unreadable",
+                "detail": "无法读取 /proc/self/mountinfo：" + str(exc),
+            })
+    if topology is None:
+        topology = discover_device_topology()
+    return build_storage_usage(
+        parse_mountinfo(mountinfo_text),
+        zfs_pools or [],
+        statfs=statfs,
+        diagnostics=diagnostics,
+        zfs_dataset_usage=zfs_dataset_usage or {},
+        topology=topology,
+        zfs_members=zfs_members or {},
+    )
+
+
+def main() -> None:
+    """Child-process entry point reading ZFS inputs as JSON from stdin."""
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object")
+        result = scan_local_storage(
+            payload.get("zfsPools") or [],
+            payload.get("zfsMembers") or {},
+            payload.get("zfsDatasetUsage") or {},
+        )
+        json.dump(result, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+        sys.stdout.write("\n")
+    except Exception as exc:  # print to stderr; the parent reports the failure
+        print(type(exc).__name__ + ": " + str(exc), file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

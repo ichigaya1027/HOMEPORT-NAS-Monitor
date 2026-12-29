@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import http.server
+import json
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -388,7 +391,7 @@ class RecoveryTests(unittest.TestCase):
         clock = [datetime(2026, 12, 20, 1, 0, 0).timestamp()]
         with tempfile.TemporaryDirectory() as directory:
             notifier = nas_monitor.Notifier(
-                "https://example.invalid/webhook",
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123",
                 state_path=Path(directory) / "notify-state.json",
                 daily_hour=23,
                 clock=lambda: clock[0],
@@ -797,12 +800,17 @@ class StorageScanTests(unittest.TestCase):
         self.assertEqual(result["freeBytes"], 700)
         self.assertEqual(result["usedPercent"], 22.2)
 
-    def test_zfs_fallback_subtracts_pool_slop(self):
-        # Without dataset details, the pool-level slop (1/32) is removed.
+    def test_zfs_without_dataset_usage_is_not_estimated_from_pool_size(self):
+        # zpool size includes RAIDZ parity (physical capacity); without the
+        # root dataset used/available the pool must not be counted.
         pools = [{"name": "tank", "sizeBytes": 3200, "allocBytes": 400, "freeBytes": 2800, "health": "ONLINE"}]
         result = self._scan([], pools=pools, stats={})
-        self.assertEqual(result["totalBytes"], 3100)
-        self.assertEqual(result["freeBytes"], 2700)
+        self.assertEqual(result["totalBytes"], 0)
+        self.assertEqual(result["objectCount"], 0)
+        self.assertTrue(any(
+            item.get("code") == "zfs-dataset-usage-unavailable" and item.get("name") == "tank"
+            for item in result["diagnostics"]
+        ))
 
     def test_filesystem_total_excludes_root_reserved_blocks(self):
         # f_bfree - f_bavail is root-only reserve and must not be included.
@@ -1163,6 +1171,77 @@ class StorageScanTests(unittest.TestCase):
         self.assertEqual(result["totalBytes"], 3000)
         self.assertEqual(result["objects"][0]["mountpoint"], "/vol1")
 
+    def test_system_zfs_pool_members_marked_system_not_covered(self):
+        mounts = [self._mount("/", "rpool/ROOT", "zfs", "0:30")]
+        pools = [{"name": "rpool", "sizeBytes": 1000, "allocBytes": 200, "freeBytes": 800, "health": "ONLINE"}]
+        zfs_usage = {"rpool": {"rootDataset": "rpool", "usedBytes": 200, "availableBytes": 800}}
+        devices = {
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+        }
+        result = self._scan(
+            mounts,
+            pools=pools,
+            zfs_usage=zfs_usage,
+            topology=self._topology(devices),
+            zfs_members={"rpool": ["/dev/sda2"]},
+        )
+        self.assertEqual(result["totalBytes"], 0)
+        member = next(item for item in result["excluded"] if item.get("name") == "sda2")
+        self.assertEqual(member["reason"], "system-filesystem")
+        self.assertFalse(any(item.get("reason") == "covered-by-zfs-pool" for item in result["excluded"]))
+
+    def test_used_is_clamped_when_bfree_exceeds_blocks(self):
+        stats = mock.Mock()
+        stats.f_frsize = 1
+        stats.f_bsize = 1
+        stats.f_blocks = 100
+        stats.f_bfree = 150
+        stats.f_bavail = 40
+        mounts = [self._mount("/mnt/x", "/dev/sdb1", "ext4", "8:17")]
+        result = storage_scan.build_storage_usage(mounts, [], statfs=lambda target: stats)
+        self.assertEqual(result["objects"][0]["usedBytes"], 0)
+        self.assertEqual(result["objects"][0]["availableBytes"], 40)
+        self.assertEqual(result["totalBytes"], 40)
+
+    def test_provided_zfs_inputs_do_not_run_zfs_commands(self):
+        pools = [{"name": "tank", "sizeBytes": 1000, "allocBytes": 200, "freeBytes": 800, "health": "ONLINE"}]
+        zfs_usage = {"tank": {"rootDataset": "tank", "usedBytes": 200, "availableBytes": 700}}
+        with mock.patch.object(storage_scan, "_run", side_effect=AssertionError("unexpected zfs command")):
+            result = storage_scan.scan_storage(
+                zfs_pools=pools,
+                zfs_members={},
+                zfs_dataset_usage=zfs_usage,
+                mountinfo_text="",
+                topology={"devices": {}, "btrfsFsid": {}},
+            )
+        self.assertEqual(result["totalBytes"], 900)
+        self.assertEqual(result["objects"][0]["name"], "tank")
+
+
+class ZfsDiscoveryTests(unittest.TestCase):
+    def test_dataset_usage_without_pools_does_not_run_zfs(self):
+        with mock.patch.object(storage_scan, "_run") as run:
+            result = storage_scan.discover_zfs_dataset_usage([])
+        self.assertEqual(result, {})
+        run.assert_not_called()
+
+
+class StorageScanCliTests(unittest.TestCase):
+    def test_child_entry_accepts_json_on_stdin(self):
+        payload = {"zfsPools": [], "zfsMembers": {}, "zfsDatasetUsage": {}}
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "server/storage_scan.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertIn("objects", data)
+        self.assertIn("diagnostics", data)
+
 
 
 class StorageUsageApiTests(unittest.TestCase):
@@ -1185,3 +1264,251 @@ class StorageUsageApiTests(unittest.TestCase):
         self.assertIn('setText("kpiStorage", formatCapacityPair(storageUsed, storageTotal))', app)
         self.assertIn('setText("kpiStoragePercent"', app)
         self.assertIn('setText("kpiStorageFree"', app)
+
+
+class StorageIsolationTests(unittest.TestCase):
+    def test_hung_child_is_killed_without_blocking(self):
+        with mock.patch.object(
+            nas_monitor,
+            "storage_scan_command",
+            return_value=[sys.executable, "-c", "import time; time.sleep(10)"],
+        ):
+            started = time.monotonic()
+            usage, error = nas_monitor.run_storage_scan({}, timeout=0.5)
+            elapsed = time.monotonic() - started
+        self.assertIsNone(usage)
+        self.assertIn("超时", error)
+        self.assertLess(elapsed, 4.0)
+
+    def test_child_error_is_reported(self):
+        with mock.patch.object(
+            nas_monitor,
+            "storage_scan_command",
+            return_value=[
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('boom'); sys.exit(2)",
+            ],
+        ):
+            usage, error = nas_monitor.run_storage_scan({}, timeout=5)
+        self.assertIsNone(usage)
+        self.assertIn("boom", error)
+
+    def test_failed_scan_retains_last_valid_usage_and_marks_status(self):
+        state = nas_monitor.StorageScanState(interval=30)
+        state.begin(1000.0)
+        state.finish({"totalBytes": 10, "objects": []}, None, 1000.0)
+        usage, status = state.snapshot(1001.0)
+        self.assertEqual(usage["totalBytes"], 10)
+        self.assertEqual(status["status"], "ok")
+        self.assertFalse(status["stale"])
+        state.begin(1031.0)
+        state.finish(None, "扫描超时", 1031.0)
+        usage, status = state.snapshot(1032.0)
+        self.assertEqual(usage["totalBytes"], 10)
+        self.assertEqual(status["status"], "error")
+        self.assertTrue(status["stale"])
+        self.assertEqual(status["error"], "扫描超时")
+        self.assertIsNotNone(status["lastSuccessAt"])
+
+    def test_snapshot_exposes_storage_scan_status(self):
+        fast = {
+            "system": {"cpu": {}, "memory": {}},
+            "arc": {},
+            "storageUsage": {"totalBytes": 100},
+            "storageStatus": {"status": "error", "stale": True, "error": "timeout"},
+        }
+        snapshot = nas_monitor.build_snapshot(fast, {}, {"cpu": [], "memory": [], "arc": [], "rx": [], "tx": []}, 1)
+        self.assertEqual(snapshot["storage"]["usage"]["totalBytes"], 100)
+        self.assertEqual(snapshot["storage"]["usageStatus"]["status"], "error")
+        self.assertIn("storageIntervalSeconds", snapshot["meta"])
+
+    def test_fast_path_does_not_run_storage_scan(self):
+        collector = nas_monitor.Collector()
+        with (
+            mock.patch.object(
+                nas_monitor.storage_scan,
+                "scan_storage",
+                side_effect=AssertionError("fast path called scan_storage"),
+            ),
+            mock.patch.object(nas_monitor, "collect_cpu", return_value={"usage": 0.0}),
+            mock.patch.object(nas_monitor, "collect_hwmon", return_value=([], [], [], {})),
+            mock.patch.object(nas_monitor, "collect_gpu", return_value=None),
+            mock.patch.object(nas_monitor, "collect_arc", return_value={"available": False}),
+            mock.patch.object(nas_monitor, "collect_pools_fast", return_value=[]),
+            mock.patch.object(nas_monitor, "collect_uptime", return_value=(1, "x")),
+        ):
+            fast = collector._collect_fast()
+        self.assertNotIn("storageUsage", fast)
+
+
+class CpuTrackerFirstSampleTests(unittest.TestCase):
+    def test_first_sample_uses_distinct_baseline(self):
+        tracker = nas_monitor.CpuTracker()
+        readings = [
+            ((100, 0, 0, 1000, 0, 0, 0, 0), {"cpu0": (100, 0, 0, 1000, 0, 0, 0, 0)}),
+            ((120, 0, 10, 1070, 0, 0, 0, 0), {"cpu0": (120, 0, 10, 1070, 0, 0, 0, 0)}),
+        ]
+        with (
+            mock.patch.object(nas_monitor.CpuTracker, "_read", side_effect=readings),
+            mock.patch.object(nas_monitor.time, "sleep"),
+        ):
+            sample = tracker.sample()
+        self.assertAlmostEqual(sample["usage"], 30.0, places=1)
+
+
+class RecoveryEdgeCaseTests(unittest.TestCase):
+    def test_scan_without_errors_field_is_not_a_recovery(self):
+        snapshot = {
+            "meta": fresh_meta(),
+            "storage": {"pools": [{"name": "tank", "health": "ONLINE", "scan": {}}]},
+        }
+        self.assertFalse(nas_monitor._recovery_confirmed("zfs:pool:tank:scan", snapshot))
+        snapshot["storage"]["pools"][0]["scan"] = {"errors": 0}
+        self.assertTrue(nas_monitor._recovery_confirmed("zfs:pool:tank:scan", snapshot))
+
+    def test_unreadable_memory_is_not_a_zero_usage_observation(self):
+        with mock.patch.object(nas_monitor, "read_text", return_value=""):
+            memory = nas_monitor.collect_memory()
+        self.assertIsNone(memory["percent"])
+        snapshot = {"meta": fresh_meta(), "system": {"memory": memory}}
+        self.assertFalse(nas_monitor._recovery_confirmed("system:memory", snapshot))
+
+
+class NotifierValidationTests(unittest.TestCase):
+    def test_init_rejects_non_official_webhook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "notify-state.json"
+            with self.assertRaises(ValueError):
+                nas_monitor.Notifier("https://example.invalid/webhook", state_path=state_path)
+            notifier = nas_monitor.Notifier(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc",
+                state_path=state_path,
+            )
+            self.assertTrue(notifier._webhook.endswith("key=abc"))
+
+
+class DockerParsingTests(unittest.TestCase):
+    def test_non_dict_and_bad_field_types_are_ignored(self):
+        containers = nas_monitor.parse_docker_containers([
+            None,
+            "not-a-dict",
+            {"Names": "bad", "State": 123, "Id": "abcdef123456"},
+            {"Names": ["/web", 42], "State": "running", "Status": "Up", "Image": "nginx"},
+        ])
+        names = [item["name"] for item in containers]
+        self.assertIn("web", names)
+        self.assertIn("abcdef123456", names)
+        self.assertTrue(all(isinstance(item, dict) for item in containers))
+
+    def test_invalid_api_scheme_is_rejected_before_network(self):
+        with (
+            mock.patch.dict(os.environ, {"NAS_MONITOR_DOCKER_API": "file:///etc/passwd"}),
+            mock.patch.object(nas_monitor.urllib.request, "build_opener") as opener,
+        ):
+            result = nas_monitor.collect_docker()
+        self.assertFalse(result["available"])
+        self.assertIn("URL 无效", result["error"])
+        opener.assert_not_called()
+
+
+class RequestPathHardeningTests(unittest.TestCase):
+    class FakeCollector:
+        def get_snapshot(self, timeout=0.1):
+            return None
+
+    def test_nul_byte_path_returns_400(self):
+        server = nas_monitor.MonitorHTTPServer(
+            ("127.0.0.1", 0), nas_monitor.MonitorHandler, self.FakeCollector()
+        )
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(base + "/assets/a%00b", timeout=3)
+            self.assertEqual(caught.exception.code, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+class UtilityRobustnessTests(unittest.TestCase):
+    def test_as_int_handles_infinity(self):
+        self.assertIsNone(nas_monitor.as_int(float("inf")))
+
+    def test_collect_uptime_handles_empty_file(self):
+        with mock.patch.object(nas_monitor, "read_text", return_value=""):
+            uptime, boot = nas_monitor.collect_uptime()
+        self.assertEqual(uptime, 0)
+        self.assertTrue(boot)
+
+    def test_command_path_falls_back_to_sbin(self):
+        with (
+            mock.patch.object(nas_monitor.shutil, "which", return_value=None),
+            mock.patch.object(
+                nas_monitor.Path,
+                "is_file",
+                lambda self: str(self) == "/usr/sbin/zpool",
+            ),
+        ):
+            self.assertEqual(nas_monitor.command_path("zpool"), "/usr/sbin/zpool")
+
+
+class SmartSsdSpareTests(unittest.TestCase):
+    def test_ssd_spare_below_ten_warns_even_with_zero_threshold(self):
+        payload = {
+            "smart_status": {"passed": True},
+            "model_name": "SSD",
+            "ata_smart_attributes": {
+                "table": [{
+                    "id": 232,
+                    "name": "Available_Reserved_Space",
+                    "value": 5,
+                    "worst": 5,
+                    "thresh": 0,
+                    "when_failed": "",
+                    "raw": {"value": 5},
+                }]
+            },
+        }
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        with mock.patch.object(nas_monitor, "run", return_value=(0, json.dumps(payload), "")):
+            result = nas_monitor.read_smart("/dev/sdb", "/usr/sbin/smartctl")
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        self.assertTrue(any(
+            item.get("id") == 232 and item.get("severity") == "warning"
+            for item in result.get("issues", [])
+        ))
+
+
+class SlowCollectionIsolationTests(unittest.TestCase):
+    def test_slow_collection_does_not_mutate_fast_pools(self):
+        fast = {
+            "pools": [{"name": "tank", "errors": "", "datasets": [], "readBps": 5}],
+            "system": {"memory": {}},
+        }
+        collector = object.__new__(nas_monitor.Collector)
+        collector.slow_budget = 1.0
+
+        def fake_enrich(pools, member_sink=None):
+            for pool in pools:
+                pool["errors"] = "mutated"
+            return pools, {}
+
+        with (
+            mock.patch.object(nas_monitor, "enrich_pools", side_effect=fake_enrich),
+            mock.patch.object(nas_monitor, "collect_disks", return_value=[]),
+            mock.patch.object(nas_monitor, "collect_services", return_value=[]),
+            mock.patch.object(nas_monitor, "collect_mdraid", return_value=[]),
+            mock.patch.object(nas_monitor, "collect_docker", return_value={}),
+            mock.patch.object(nas_monitor, "collect_system_identity", return_value={}),
+            mock.patch.object(nas_monitor, "collect_memory_hardware"),
+            mock.patch.object(nas_monitor, "collect_ups", return_value=None),
+        ):
+            slow = nas_monitor.Collector._collect_slow(collector, fast, [])
+        self.assertEqual(fast["pools"][0]["errors"], "")
+        self.assertEqual(slow["pools"][0]["errors"], "mutated")

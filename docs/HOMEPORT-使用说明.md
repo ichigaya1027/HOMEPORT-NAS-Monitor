@@ -95,7 +95,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | ZFS 数据校验 / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
-| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计，诊断信息见 `storage.usage`；总量为 `used + available`，不含文件系统保留空间 |
+| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`；每 30 秒在独立可终止子进程中扫描（`statvfs()` 阻塞不会拖住 5 秒快采链路），ZFS 命令结果复用后台采集缓存；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计；总量为 `used + available`，不含文件系统保留空间；ZFS 无根数据集容量时不回退到 zpool 物理容量，扫描状态见 `storage.usageStatus` |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`，自动尝试 `-d sat` 等透传类型 |
 | mdadm | `/proc/mdstat`、`/sys/block/md*/md` |
@@ -437,7 +437,8 @@ sudo python3 server/nas_monitor.py \
   --host 0.0.0.0 \
   --port 8090 \
   --interval 5 \
-  --smart-interval 30
+  --smart-interval 30 \
+  --storage-interval 30
 ```
 
 | 参数 | 默认 | 说明 |
@@ -446,6 +447,7 @@ sudo python3 server/nas_monitor.py \
 | `--port` | `8090` | 监听端口 |
 | `--interval` | `5` | CPU/内存/温度/网络刷新秒数 |
 | `--smart-interval` | `30` | SMART/ZFS 详情/服务刷新秒数 |
+| `--storage-interval` | `30` | 通用存储空间扫描刷新秒数（独立子进程，不与快采链路耦合） |
 | `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
 
 ## 9.3 企业微信机器人推送

@@ -409,6 +409,7 @@
     snapshot.storage.disks = Array.isArray(snapshot.storage.disks) ? snapshot.storage.disks : [];
     snapshot.storage.arc = snapshot.storage.arc || {};
     snapshot.storage.usage = snapshot.storage.usage || {};
+    snapshot.storage.usageStatus = snapshot.storage.usageStatus || {};
     snapshot.storage.usage.objects = Array.isArray(snapshot.storage.usage.objects) ? snapshot.storage.usage.objects : [];
     snapshot.storage.usage.excluded = Array.isArray(snapshot.storage.usage.excluded) ? snapshot.storage.usage.excluded : [];
     snapshot.storage.usage.duplicates = Array.isArray(snapshot.storage.usage.duplicates) ? snapshot.storage.usage.duplicates : [];
@@ -1216,10 +1217,38 @@
 
   function renderUsage() {
     const usage = state.snapshot.storage.usage || {};
+    const usageStatus = state.snapshot.storage.usageStatus || {};
     const objects = Array.isArray(usage.objects) ? usage.objects : [];
     const list = $("#usageList");
     if (!list) return;
-    setText("usageMeta", objects.length ? objects.length + " 个对象" : "—");
+    const status = String(usageStatus.status || "ok");
+    let meta = objects.length ? objects.length + " 个对象" : "—";
+    if (status === "error") {
+      meta += objects.length ? " · 扫描失败，显示上次有效数据" : " · 扫描失败";
+    } else if (status === "warming") {
+      meta = objects.length ? meta + " · 扫描中" : "扫描中…";
+    }
+    setText("usageMeta", meta);
+    const statusEl = $("#usageStatus");
+    if (statusEl) {
+      if (status === "error") {
+        const last = usageStatus.lastSuccessAt ? "，上次成功 " + formatTime(usageStatus.lastSuccessAt) : "，暂无有效数据";
+        statusEl.textContent = "存储扫描失败" + last +
+          (usageStatus.error ? "：" + usageStatus.error : "");
+        statusEl.hidden = false;
+      } else if (status === "warming") {
+        statusEl.textContent = "首次存储扫描尚未完成，稍后自动刷新。";
+        statusEl.hidden = false;
+      } else if (usageStatus.stale) {
+        statusEl.textContent = "存储数据可能已过期" +
+          (usageStatus.ageSeconds !== null && usageStatus.ageSeconds !== undefined
+            ? "（" + Math.round(usageStatus.ageSeconds) + " 秒前更新）" : "");
+        statusEl.hidden = false;
+      } else {
+        statusEl.textContent = "";
+        statusEl.hidden = true;
+      }
+    }
 
     if (!objects.length) {
       list.innerHTML = '<p class="disk-unavailable">' +

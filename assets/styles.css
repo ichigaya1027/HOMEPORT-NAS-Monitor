@@ -1809,6 +1809,23 @@ html[data-theme="light"] .capacity-track {
   gap: 9px;
 }
 
+.usage-status {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(232, 169, 62, 0.35);
+  border-radius: 8px;
+  background: rgba(232, 169, 62, 0.08);
+  color: var(--amber);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.usage-status[hidden] {
+  display: none;
+}
+
 .usage-row {
   display: grid;
   grid-template-columns: minmax(0, 1.5fr) minmax(56px, 0.4fr) minmax(0, 1.2fr) minmax(52px, 0.34fr);
