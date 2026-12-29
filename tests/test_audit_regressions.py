@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "server"))
 
 import docker_proxy  # noqa: E402
 import nas_monitor  # noqa: E402
+import storage_scan  # noqa: E402
 
 
 def fresh_meta(**overrides):
@@ -642,3 +643,175 @@ class ApiFreshnessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class StorageScanTests(unittest.TestCase):
+    @staticmethod
+    def _mount(target, source, fs_type, major_minor, root="/"):
+        return {
+            "mountPoint": target,
+            "fsRoot": root,
+            "majorMinor": major_minor,
+            "fsType": fs_type,
+            "source": source,
+        }
+
+    @staticmethod
+    def _stat(total, used, available=None):
+        stats = mock.Mock()
+        stats.f_frsize = 1
+        stats.f_bsize = 1
+        stats.f_blocks = total
+        stats.f_bfree = total - used
+        stats.f_bavail = available if available is not None else total - used
+        return stats
+
+    def _scan(self, mounts, pools=None, stats=None):
+        stats = stats or {}
+        return storage_scan.build_storage_usage(
+            mounts,
+            pools or [],
+            statfs=lambda target: stats.get(target, self._stat(0, 0)),
+        )
+
+    def test_system_root_and_efi_excluded_but_data_fs_on_system_disk_kept(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/boot/efi", "/dev/sda1", "vfat", "8:1"),
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/var", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/vol1", "/dev/mapper/trim-0", "btrfs", "0:52"),
+        ]
+        result = self._scan(mounts, stats={
+            "/vol1": self._stat(1000, 400),
+        })
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertEqual(result["usedBytes"], 400)
+        self.assertEqual(len(result["objects"]), 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/vol1")
+        self.assertTrue(any(item["kind"] == "filesystem" for item in result["excluded"]))
+
+    def test_independent_var_usr_home_are_counted(self):
+        mounts = [
+            self._mount("/", "/dev/nvme0n1p1", "ext4", "259:1"),
+            self._mount("/home", "/dev/nvme1n1", "xfs", "259:5"),
+            self._mount("/usr", "/dev/nvme1n1", "xfs", "259:5"),
+        ]
+        result = self._scan(mounts, stats={"/home": self._stat(200, 80)})
+        self.assertEqual(result["totalBytes"], 200)
+        self.assertEqual(len(result["objects"]), 1)
+        object_ = result["objects"][0]
+        self.assertEqual(sorted(object_["mountpoints"]), ["/home", "/usr"])
+        self.assertTrue(any(item["fsType"] == "xfs" for item in result["duplicates"]))
+
+    def test_zfs_pool_counted_once_and_member_partition_ignored(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/vol2", "tank", "zfs", "0:100"),
+            self._mount("/vol2/data", "tank/data", "zfs", "0:101"),
+            self._mount("/vol1", "/dev/sdb1", "zfs_member", "8:17"),
+        ]
+        pools = [{"name": "tank", "sizeBytes": 5000, "allocBytes": 1200, "freeBytes": 3800, "health": "ONLINE"}]
+        result = self._scan(mounts, pools=pools, stats={"tank": self._stat(9999, 9999)})
+        self.assertEqual(result["totalBytes"], 5000)
+        self.assertEqual(result["usedBytes"], 1200)
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["kind"], "zfs")
+        self.assertEqual(result["objects"][0]["mountpoints"], ["/vol2", "/vol2/data"])
+
+    def test_duplicate_mounts_do_not_double_count(self):
+        mounts = [
+            self._mount("/data", "/dev/mapper/vg-data", "ext4", "253:7"),
+            self._mount("/mnt/data", "/dev/mapper/vg-data", "ext4", "253:7"),
+            self._mount("/bind", "/dev/mapper/vg-data", "ext4", "253:7", root="/sub"),
+        ]
+        result = self._scan(mounts, stats={"/data": self._stat(1000, 250)})
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertEqual(result["objectCount"], 1)
+        self.assertTrue(any(len(item["mountPoints"]) == 3 for item in result["duplicates"]))
+
+    def test_btrfs_subvolumes_with_different_device_numbers_count_once(self):
+        mounts = [
+            self._mount("/vol1", "/dev/mapper/trim-0", "btrfs", "0:52", root="/"),
+            self._mount("/vol1/data", "/dev/mapper/trim-0", "btrfs", "0:53", root="/data"),
+        ]
+        result = self._scan(mounts, stats={"/vol1": self._stat(1000, 300)})
+        self.assertEqual(result["totalBytes"], 1000)
+        self.assertEqual(result["objectCount"], 1)
+
+    def test_pseudo_network_and_unknown_filesystems_are_skipped_with_diagnostics(self):
+        mounts = [
+            self._mount("/proc", "proc", "proc", "0:3"),
+            self._mount("/mnt/nfs", "nas:/export", "nfs4", "0:50"),
+            self._mount("/mnt/weird", "weird", "unknownfs", "0:60"),
+        ]
+        result = self._scan(mounts)
+        self.assertEqual(result["totalBytes"], 0)
+        codes = {item["code"] for item in result["diagnostics"]}
+        self.assertIn("network-filesystem-skipped", codes)
+        self.assertIn("unsupported-filesystem", codes)
+
+    def test_unhealthy_zfs_pool_skipped_with_diagnostic(self):
+        pools = [{
+            "name": "bad",
+            "sizeBytes": 5000,
+            "allocBytes": 1000,
+            "freeBytes": 4000,
+            "health": "FAULTED",
+        }]
+        result = self._scan([], pools=pools)
+        self.assertEqual(result["totalBytes"], 0)
+        self.assertTrue(any(item["code"] == "zfs-unhealthy" for item in result["diagnostics"]))
+
+    def test_mountinfo_parser_handles_optional_fields_and_escapes(self):
+        text = (
+            "30 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n"
+            "99 30 0:39 / /vol\\0402 rw,noatime shared:50 - zfs tank rw\n"
+        )
+        mounts = storage_scan.parse_mountinfo(text)
+        self.assertEqual([item["mountPoint"] for item in mounts], ["/", "/vol 2"])
+        self.assertEqual(mounts[1]["fsType"], "zfs")
+        self.assertEqual(mounts[1]["majorMinor"], "0:39")
+
+    def test_statfs_failure_is_diagnosed_not_included(self):
+        mounts = [self._mount("/data", "/dev/sdb1", "ext4", "8:17")]
+        def failing_statfs(target):
+            raise OSError("no such path")
+        result = storage_scan.build_storage_usage(mounts, [], statfs=failing_statfs)
+        self.assertEqual(result["totalBytes"], 0)
+        self.assertTrue(any(item["code"] == "statfs-failed" for item in result["diagnostics"]))
+
+    def test_zfs_pool_containing_root_is_excluded(self):
+        mounts = [
+            self._mount("/", "rpool/ROOT", "zfs", "0:30"),
+            self._mount("/data", "tank", "zfs", "0:31"),
+        ]
+        pools = [
+            {"name": "rpool", "sizeBytes": 1000, "allocBytes": 200, "freeBytes": 800, "health": "ONLINE"},
+            {"name": "tank", "sizeBytes": 5000, "allocBytes": 300, "freeBytes": 4700, "health": "ONLINE"},
+        ]
+        result = self._scan(mounts, pools=pools, stats={})
+        self.assertEqual(result["totalBytes"], 5000)
+        self.assertEqual([item["name"] for item in result["objects"]], ["tank"])
+
+
+
+class StorageUsageApiTests(unittest.TestCase):
+    def test_build_snapshot_exposes_storage_usage(self):
+        fast = {
+            "system": {"cpu": {}, "memory": {}},
+            "arc": {},
+            "storageUsage": {"totalBytes": 100, "usedBytes": 40, "freeBytes": 60, "usedPercent": 40.0},
+        }
+        snapshot = nas_monitor.build_snapshot(fast, {}, {"cpu": [], "memory": [], "arc": [], "rx": [], "tx": []}, 1)
+        self.assertEqual(snapshot["storage"]["usage"]["totalBytes"], 100)
+        self.assertEqual(snapshot["storage"]["usage"]["usedPercent"], 40.0)
+
+    def test_homepage_kpi_uses_storage_usage_not_arc(self):
+        html = (ROOT / "index.html").read_text(encoding="utf-8")
+        app = (ROOT / "assets/app.js").read_text(encoding="utf-8")
+        self.assertIn('id="kpiStorage"', html)
+        self.assertIn("存储空间占用", html)
+        self.assertNotIn('id="kpiArc"', html)
+        self.assertIn('setText("kpiStorage", formatCapacityPair(storageUsed, storageTotal))', app)
+        self.assertIn('setText("kpiStoragePercent"', app)
+        self.assertIn('setText("kpiStorageFree"', app)

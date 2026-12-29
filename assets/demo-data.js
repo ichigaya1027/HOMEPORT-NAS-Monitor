@@ -516,6 +516,17 @@
             datasets: datasets
           }
         ],
+        usage: {
+          totalBytes: poolSize,
+          usedBytes: poolAlloc,
+          freeBytes: poolFree,
+          usedPercent: round(poolCapacity, 1),
+          objectCount: 2,
+          objects: [],
+          excluded: [],
+          duplicates: [],
+          diagnostics: []
+        },
         arc: {
           hitRate: state.arc,
           dataHitRate: 98.2,

@@ -695,6 +695,25 @@ html[data-theme="light"] .theme-icon-sun {
   text-overflow: ellipsis;
 }
 
+.kpi-value--storage {
+  font-size: 19px;
+  letter-spacing: -0.035em;
+  white-space: nowrap;
+}
+
+.kpi-sub--split {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kpi-sub--split strong {
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-weight: 550;
+}
+
 /* ---------- alerts ---------- */
 .alerts {
   margin-bottom: 18px;
@@ -3205,6 +3224,10 @@ html[data-theme="light"] .skeleton::after {
 
   .kpi-sub {
     font-size: 9px;
+  }
+
+  .kpi-value--storage {
+    font-size: 16px;
   }
 
   .perf-body {

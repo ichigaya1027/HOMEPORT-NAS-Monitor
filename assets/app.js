@@ -113,6 +113,22 @@
     return next.toFixed(index === 0 ? 0 : places) + " " + units[index];
   }
 
+  function formatCapacityPair(usedBytes, totalBytes) {
+    const used = number(usedBytes);
+    const total = number(totalBytes);
+    if (used === null || total === null || total <= 0) return "—";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let index = 0;
+    let totalNext = total;
+    while (totalNext >= 1024 && index < units.length - 1) {
+      totalNext /= 1024;
+      index += 1;
+    }
+    const places = totalNext >= 100 ? 1 : totalNext >= 10 ? 1 : 2;
+    const divisor = 1024 ** index;
+    return (used / divisor).toFixed(places) + " / " + totalNext.toFixed(places) + " " + units[index];
+  }
+
   function formatRate(bytesPerSecond) {
     const value = number(bytesPerSecond);
     if (value === null) return "—";
@@ -392,6 +408,7 @@
     snapshot.storage.pools = Array.isArray(snapshot.storage.pools) ? snapshot.storage.pools : [];
     snapshot.storage.disks = Array.isArray(snapshot.storage.disks) ? snapshot.storage.disks : [];
     snapshot.storage.arc = snapshot.storage.arc || {};
+    snapshot.storage.usage = snapshot.storage.usage || {};
     snapshot.storage.pools.forEach(function (pool) {
       pool.datasets = Array.isArray(pool.datasets) ? pool.datasets : [];
       pool.scan = pool.scan || null;
@@ -786,15 +803,18 @@
 
     const cpuUsage = number(cpu.usage);
     const memPercent = number(memory.percent);
-    const arcHit = number(arc.hitRate);
     const maxTemp = number(thermal.max);
+    const storageUsage = snapshot.storage.usage || {};
+    const storageTotal = number(storageUsage.totalBytes);
+    const storageUsed = number(storageUsage.usedBytes);
+    const storagePercent = number(storageUsage.usedPercent);
     setText("kpiCpu", formatPercent(cpuUsage));
     setText("kpiMem", formatPercent(memPercent));
-    setText("kpiArc", arcHit === null ? "—" : formatPercent(arcHit));
+    setText("kpiStorage", formatCapacityPair(storageUsed, storageTotal));
     setText("kpiTemp", maxTemp === null ? "—" : String(Math.round(maxTemp)));
     setWidth("kpiCpuBar", cpuUsage);
     setWidth("kpiMemBar", memPercent);
-    setWidth("kpiArcBar", arcHit || 0);
+    setWidth("kpiStorageBar", storagePercent || 0);
     setWidth("kpiTempBar", maxTemp === null ? 0 : clamp(maxTemp, 0, 100));
 
     const cpuDetail = [];
@@ -804,7 +824,8 @@
     setText("kpiCpuSub", cpuDetail.join(" · ") || "等待 CPU 信息");
 
     setText("kpiMemSub", formatBytes(memory.usedBytes) + " / " + formatBytes(memory.totalBytes) + (number(memory.arcBytes) ? " · ARC " + formatBytes(memory.arcBytes) : ""));
-    setText("kpiArcSub", number(arc.sizeBytes) === null && number(arc.maxBytes) === null ? "ARC 数据不可用" : "ARC " + formatBytes(arc.sizeBytes) + " / " + formatBytes(arc.maxBytes));
+    setText("kpiStoragePercent", storagePercent === null ? "—" : formatPercent(storagePercent) + "%");
+    setText("kpiStorageFree", storageTotal > 0 ? formatBytes(storageUsage.freeBytes) : "—");
 
     const tempParts = [];
     if (number(cpu.temperature) !== null) tempParts.push("CPU " + cpu.temperature + "°");

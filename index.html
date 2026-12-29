@@ -199,12 +199,15 @@
           </article>
           <article class="kpi">
             <div class="kpi-head">
-              <span class="kpi-label">ZFS 命中率</span>
+              <span class="kpi-label">存储空间占用</span>
               <svg class="icon" aria-hidden="true"><use href="#i-database"></use></svg>
             </div>
-            <div class="kpi-value"><span id="kpiArc">—</span><small>%</small></div>
-            <div class="mini-track"><span id="kpiArcBar" class="is-violet" style="width:0%"></span></div>
-            <div class="kpi-sub" id="kpiArcSub">—</div>
+            <div class="kpi-value kpi-value--storage"><span id="kpiStorage">—</span></div>
+            <div class="mini-track"><span id="kpiStorageBar" class="is-violet" style="width:0%"></span></div>
+            <div class="kpi-sub kpi-sub--split">
+              <span>已用 <strong id="kpiStoragePercent">—</strong></span>
+              <span>剩余 <strong id="kpiStorageFree">—</strong></span>
+            </div>
           </article>
           <article class="kpi">
             <div class="kpi-head">

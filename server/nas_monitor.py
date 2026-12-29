@@ -35,6 +35,7 @@ import re
 import shutil
 import signal
 import socket
+import storage_scan
 import subprocess
 import tempfile
 import threading
@@ -3277,6 +3278,7 @@ def build_snapshot(
             "smartSummary": smart_summary,
             "mdArrays": slow.get("mdArrays", []),
             "docker": slow.get("docker", {}),
+            "usage": fast.get("storageUsage") or {},
         },
         "thermal": thermal,
         "power": {
@@ -3414,6 +3416,11 @@ class Collector:
         gpu = collect_gpu()
         network = self._network_tracker.sample()
         arc = self._arc_hit_tracker.sample(collect_arc())
+        try:
+            storage_usage = storage_scan.scan_storage()
+        except Exception as exc:  # storage summary must not take down the collector
+            storage_usage = {"totalBytes": 0, "usedBytes": 0, "freeBytes": 0, "usedPercent": None, "objects": [],
+                             "diagnostics": [{"code": "scan-failed", "detail": str(exc)}]}
         pools = collect_pools_fast()
         io_rates = self._pool_io_tracker.sample([pool.get("name") for pool in pools])
         for pool in pools:
@@ -3443,6 +3450,7 @@ class Collector:
             "cpuPowerWatts": cpu_power,
             "network": network,
             "arc": arc,
+            "storageUsage": storage_usage,
             "pools": pools,
             "interval": self.interval,
             "smartInterval": self.smart_interval,

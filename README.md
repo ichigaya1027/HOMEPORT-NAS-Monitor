@@ -47,9 +47,10 @@
 | 区域 | 内容 |
 | --- | --- |
 | 顶栏 | 当前日期、时间（每秒更新）、时区、主机名、手动刷新、主题切换 |
-| 总览 | CPU、内存、ZFS ARC 命中率、最高温度四项 KPI，以及全局健康状态 |
+| 总览 | CPU、内存、存储空间占用、最高温度四项 KPI，以及全局健康状态 |
 | 告警 | SMART / ZFS / 温度 / 容量 / UPS 汇总，按严重程度排序 |
 | 处理器与内存 | CPU / 内存环形仪表、负载均值、频率、进程数、交换空间、32 线程负载条、趋势窗口（默认约 5 分钟，随采样间隔变化） |
+| 总览 · 存储空间占用 | 汇总所有本地存储对象（ZFS 池按逻辑容量计一次，非 ZFS 的独立单盘/单分区文件系统按实际文件系统身份去重），显示已用 / 总量、使用率进度条和剩余容量 |
 | ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限，以及 ARC 命中率与占用趋势 |
 | 温度与散热 | CPU、独立显卡、NVMe、RECC 内存、主板温度，风扇转速，APC UPS 状态；硬盘温度在下方硬盘详情 |
 
@@ -439,6 +440,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | ZFS Scrub / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
+| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list`（独立模块 `server/storage_scan.py`，按逻辑文件系统身份去重，系统根/引导分区不计） |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
@@ -468,6 +470,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
       "optical": { "temperature": 42.5, "txPowerDbm": -2.1, "rxPowerDbm": -3.2 } }
   },
   "storage": {
+    "usage": { "totalBytes": 0, "usedBytes": 0, "freeBytes": 0, "usedPercent": 58.1, "objectCount": 3, "objects": [], "excluded": [], "duplicates": [], "diagnostics": [] },
     "pools": [{ "name": "vault", "health": "ONLINE", "capacity": 76.4, "datasets": [] }],
     "arc": { "hitRate": 97.8, "dataHitRate": 98.2, "metadataHitRate": 96.4 },
     "disks": [{
@@ -580,6 +583,7 @@ nas-monitor/
 │   ├── demo-data.js            # 内置演示数据
 │   └── favicon.svg
 ├── server/nas_monitor.py       # 采集器 + HTTP 服务
+├── server/storage_scan.py      # 通用本地存储容量扫描/去重模块
 ├── server/docker_proxy.py      # Docker 只读容器列表代理
 ├── systemd/nas-monitor.service # 以 homeport 账户运行
 ├── systemd/homeport-docker-acl.service # 给 socket 增加代理账户 ACL
