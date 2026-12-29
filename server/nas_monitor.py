@@ -1637,21 +1637,27 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
         serial = str(disk.get("serial") or "").strip()
         if serial:
             current_serial_counts[serial] += 1
+
+    def previous_for_serial(disk: dict) -> dict | None:
+        """Return the previous sample only when serial is unique on both sides."""
+        serial = str(disk.get("serial") or "").strip()
+        if (
+            not serial
+            or current_serial_counts.get(serial) != 1
+            or previous_serial_counts.get(serial) != 1
+        ):
+            return None
+        candidate = previous_by_serial.get(serial)
+        if candidate and str(candidate.get("serial") or "").strip() == serial:
+            return candidate
+        return None
+
     for disk, result in zip(disks, results):
         if result.get("standby"):
             disk["standby"] = True
             # Never inherit SMART data by sdX name alone: the device name can
             # be reused by a different disk after hot-swap/reboot.
-            serial = str(disk.get("serial") or "").strip()
-            previous = None
-            if (
-                serial
-                and current_serial_counts.get(serial) == 1
-                and previous_serial_counts.get(serial) == 1
-            ):
-                candidate = previous_by_serial.get(serial)
-                if candidate and str(candidate.get("serial") or "").strip() == serial:
-                    previous = candidate
+            previous = previous_for_serial(disk)
             if previous:
                 for key in smart_copy_keys:
                     if key in previous:
@@ -1670,7 +1676,7 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
     # Compare with the previous SMART sample. A falling spare percentage is a
     # genuine early-warning signal, while CRC/error-log counters stay historical.
     for disk in disks:
-        previous = previous_map.get(disk.get("id"))
+        previous = previous_for_serial(disk)
         if not previous:
             continue
         spare_now = as_int(disk.get("sparePercent"))

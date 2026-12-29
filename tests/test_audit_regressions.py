@@ -1816,6 +1816,56 @@ class StandbyDiskCacheTests(unittest.TestCase):
         self.assertIsNone(result[0]["temperature"])
         nas_monitor._SMART_TYPE_CACHE.clear()
 
+    def test_spare_and_wear_deltas_use_serial_after_device_rename(self):
+        previous = [
+            {"id": "sda", "serial": "SER-A", "sparePercent": 100,
+             "wearPercent": 10, "health": "PASSED", "smartAvailable": True},
+            {"id": "sdb", "serial": "SER-B", "sparePercent": 50,
+             "wearPercent": 8, "health": "PASSED", "smartAvailable": True},
+        ]
+        results = {
+            "/dev/sda": {
+                "sparePercent": 49, "wearPercent": 9, "health": "PASSED",
+                "smartAvailable": True, "issues": [], "history": [], "attributes": [],
+            },
+            "/dev/sdb": {
+                "sparePercent": 100, "wearPercent": 10, "health": "PASSED",
+                "smartAvailable": True, "issues": [], "history": [], "attributes": [],
+            },
+        }
+
+        def command_path(name):
+            return "/usr/bin/" + name
+
+        def fake_read_smart(device, smartctl, deadline=None):
+            return results[device]
+
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        with (
+            mock.patch.object(nas_monitor, "command_path", side_effect=command_path),
+            mock.patch.object(
+                nas_monitor,
+                "run",
+                return_value=(
+                    0,
+                    self._lsblk(("sda", "B", "SER-B"), ("sdb", "A", "SER-A")),
+                    "",
+                ),
+            ),
+            mock.patch.object(nas_monitor, "read_smart", side_effect=fake_read_smart),
+        ):
+            result = nas_monitor.collect_disks({}, previous_disks=previous, budget_seconds=5)
+        by_id = {disk["id"]: disk for disk in result}
+        self.assertEqual(by_id["sda"]["spareDelta"], -1)
+        self.assertEqual(by_id["sdb"]["spareDelta"], 0)
+        self.assertEqual(by_id["sda"]["wearDelta"], 1)
+        self.assertIsNone(by_id["sdb"]["wearDelta"])
+        self.assertFalse(any(
+            item.get("id") == "available_spare_drop"
+            for item in by_id["sda"]["issues"]
+        ))
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
     def test_smart_type_cache_prunes_missing_devices_and_serial_changes(self):
         nas_monitor._SMART_TYPE_CACHE.clear()
         nas_monitor._SMART_TYPE_CACHE["/dev/sda"] = "sat"
