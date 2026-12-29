@@ -399,15 +399,15 @@
                   </svg>
                   <div class="gauge-center">
                     <strong><span id="arcHit">—</span><small>%</small></strong>
-                    <span>ARC 命中</span>
+                    <span>累计命中</span>
                   </div>
                 </div>
               </div>
               <div class="arc-facts">
                 <div><span>缓存已用</span><strong id="arcSize">—</strong></div>
                 <div><span>缓存上限</span><strong id="arcMax">—</strong></div>
-                <div><span>数据命中</span><strong id="arcDataHit">—</strong></div>
-                <div><span>元数据命中</span><strong id="arcMetaHit">—</strong></div>
+                <div><span>数据命中（累计）</span><strong id="arcDataHit">—</strong></div>
+                <div><span>元数据命中（累计）</span><strong id="arcMetaHit">—</strong></div>
               </div>
             </div>
           </div>
@@ -417,11 +417,12 @@
               <span>ARC 命中率与占用趋势</span>
               <span class="muted" id="arcTrendWindow">近 5 分钟</span>
             </div>
+            <p class="arc-trend-note">圆环为 ZFS 启动以来累计；曲线为相邻两次采样的区间命中率。</p>
             <div class="arc-charts">
               <div class="arc-chart-block">
                 <div class="legend">
-                  <span class="legend-item"><i class="legend-dot legend-dot--arc-hit"></i>命中率</span>
-                  <span class="legend-item">最近 <strong id="arcHitNow">—</strong></span>
+                  <span class="legend-item"><i class="legend-dot legend-dot--arc-hit"></i>区间命中率</span>
+                  <span class="legend-item">最新 <strong id="arcHitNow">—</strong></span>
                 </div>
                 <div class="chart chart--arc" id="arcHitChart" role="img" aria-label="ARC 命中率趋势"></div>
               </div>

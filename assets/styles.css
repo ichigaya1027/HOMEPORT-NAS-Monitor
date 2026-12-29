@@ -1288,6 +1288,13 @@ html[data-theme="light"] .card {
   min-width: 0;
 }
 
+.arc-trend-note {
+  margin: 0 0 10px;
+  color: var(--faint);
+  font-size: 8.5px;
+  line-height: 1.5;
+}
+
 .arc-chart-block .legend {
   margin-bottom: 6px;
 }
