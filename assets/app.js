@@ -1258,7 +1258,7 @@
             '<div class="usage-track"><span class="' + level + '" style="width:' + clamp(percent || 0, 0, 100).toFixed(1) + '%"></span></div>' +
           "</div>" +
           '<span class="usage-percent">' + (percent === null ? "—" : escapeHtml(formatPercent(percent)) + "%") + "</span>" +
-          '<div class="usage-sub" style="grid-column:1 / -1">' + escapeHtml(layerText) + "</div>" +
+          '<div class="usage-sub usage-layers">' + escapeHtml(layerText) + "</div>" +
         "</div>"
       );
     }).join("");

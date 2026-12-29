@@ -1811,7 +1811,10 @@ html[data-theme="light"] .capacity-track {
 
 .usage-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(72px, 0.5fr) minmax(0, 1.2fr) minmax(64px, 0.4fr);
+  grid-template-columns: minmax(0, 1.5fr) minmax(56px, 0.4fr) minmax(0, 1.2fr) minmax(52px, 0.34fr);
+  grid-template-areas:
+    "main type capacity percent"
+    "layers layers layers layers";
   gap: 8px 14px;
   align-items: center;
   padding: 10px 0;
@@ -1823,6 +1826,7 @@ html[data-theme="light"] .capacity-track {
 }
 
 .usage-main {
+  grid-area: main;
   min-width: 0;
 }
 
@@ -1857,6 +1861,7 @@ html[data-theme="light"] .capacity-track {
 }
 
 .usage-type {
+  grid-area: type;
   justify-self: start;
   padding: 2px 6px;
   border: 1px solid var(--line);
@@ -1868,6 +1873,7 @@ html[data-theme="light"] .capacity-track {
 }
 
 .usage-capacity {
+  grid-area: capacity;
   min-width: 0;
 }
 
@@ -1910,11 +1916,16 @@ html[data-theme="light"] .capacity-track {
 }
 
 .usage-percent {
+  grid-area: percent;
   justify-self: end;
   color: var(--text-soft);
   font-family: var(--mono);
   font-size: 10.5px;
   white-space: nowrap;
+}
+
+.usage-layers {
+  grid-area: layers;
 }
 
 /* ---------- thermal ---------- */
@@ -3629,6 +3640,28 @@ html[data-theme="light"] .skeleton::after {
   .footer-meta {
     justify-content: flex-start;
   }
+
+  .usage-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "main type percent"
+      "capacity capacity capacity"
+      "layers layers layers";
+    gap: 8px 10px;
+  }
+
+  .usage-name,
+  .usage-sub {
+    font-size: 9.5px;
+  }
+
+  .usage-type {
+    font-size: 8px;
+  }
+
+  .usage-pair {
+    font-size: 8px;
+  }
 }
 
 @media (max-width: 560px) {
@@ -3841,6 +3874,7 @@ html[data-theme="light"] .skeleton::after {
   .net-stat strong {
     font-size: 14px;
   }
+
 }
 
 @media (max-width: 360px) {
