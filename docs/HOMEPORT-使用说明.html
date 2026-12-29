@@ -487,6 +487,10 @@ body {
 <td><code>/proc/spl/kstat/zfs/arcstats</code> 的 hits / misses 差分与 size / c_max</td>
 </tr>
 <tr>
+<td>存储空间汇总</td>
+<td><code>/proc/self/mountinfo</code> + <code>statvfs</code> + <code>zpool list</code>；按逻辑文件系统身份去重，系统根/引导分区不计</td>
+</tr>
+<tr>
 <td>硬盘列表</td>
 <td><code>lsblk -J -b</code></td>
 </tr>

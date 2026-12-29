@@ -94,6 +94,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | ZFS 数据校验 / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
+| 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list`；按逻辑文件系统身份去重，系统根/引导分区不计，诊断信息见 `storage.usage` |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`，自动尝试 `-d sat` 等透传类型 |
 | mdadm | `/proc/mdstat`、`/sys/block/md*/md` |

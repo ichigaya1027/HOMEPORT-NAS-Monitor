@@ -441,6 +441,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
 | 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list`（独立模块 `server/storage_scan.py`，按逻辑文件系统身份去重，系统根/引导分区不计） |
+| 存储空间排除/去重详情 | `storage.usage.objects`（逐项逻辑容量）、`excluded`（系统分区）、`duplicates`（同一文件系统的多次挂载）、`diagnostics`（无法可靠识别的对象） |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
