@@ -50,7 +50,7 @@
 | 总览 | CPU、内存、ZFS ARC 命中率、最高温度四项 KPI，以及全局健康状态 |
 | 告警 | SMART / ZFS / 温度 / 容量 / UPS 汇总，按严重程度排序 |
 | 处理器与内存 | CPU / 内存环形仪表、负载均值、频率、进程数、交换空间、32 线程负载条、趋势窗口（默认约 5 分钟，随采样间隔变化） |
-| ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限 |
+| ZFS 存储池 | 健康状态、容量 / 已分配 / 可用、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限，以及 ARC 命中率与占用趋势 |
 | 温度与散热 | CPU、独立显卡、NVMe、RECC 内存、主板温度，风扇转速，APC UPS 状态；硬盘温度在下方硬盘详情 |
 
 > 硬盘温度仍保留在下方“硬盘健康”详情和温度告警中；温度卡片不再重复显示“硬盘最高”。
@@ -438,7 +438,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | ZFS 池读写速度 | `/proc/spl/kstat/zfs/<pool>/iostats` 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 `objset-*` 的 `nread` / `nwritten`） |
 | ZFS Scrub / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
-| ARC 命中率 | `/proc/spl/kstat/zfs/arcstats` |
+| ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
@@ -484,7 +484,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
   "power": { "cpuPackageWatts": 38.6, "ups": null },
   "services": [],
   "alerts": [],
-  "history": { "cpu": [], "memory": [], "arc": [], "rx": [], "tx": [] }
+  "history": { "cpu": [], "memory": [], "arc": [], "arcSize": [], "arcMax": [], "rx": [], "tx": [] }
 }
 ```
 

@@ -1236,6 +1236,8 @@ html[data-theme="light"] .card {
 
 .legend-dot--cpu { background: var(--accent); }
 .legend-dot--mem { background: var(--blue); }
+.legend-dot--arc-hit { background: var(--violet); }
+.legend-dot--arc-size { background: var(--blue); }
 .legend-dot--used { background: var(--accent); }
 .legend-dot--free { background: var(--surface-3); border: 1px solid var(--line-strong); }
 
@@ -1264,6 +1266,36 @@ html[data-theme="light"] .card {
 .chart--net {
   height: 80px;
   margin: 11px 0 5px;
+}
+
+.chart--arc {
+  height: 72px;
+}
+
+.arc-chart-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.arc-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.arc-chart-block {
+  min-width: 0;
+}
+
+.arc-chart-block .legend {
+  margin-bottom: 6px;
+}
+
+.arc-chart-block .legend strong {
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-weight: 550;
 }
 
 /* ---------- config ---------- */
@@ -3455,6 +3487,11 @@ html[data-theme="light"] .skeleton::after {
   .brand-sub,
   .host-meta {
     display: none;
+  }
+
+  .arc-charts {
+    grid-template-columns: 1fr;
+    gap: 10px;
   }
 
   .topbar {

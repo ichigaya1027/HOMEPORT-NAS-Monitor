@@ -33,7 +33,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 - CPU、GPU、HDD、NVMe、RECC 内存、主板温度
 - 主板 +3.3V / +5V / +12V / Vcore 电压
 - CPU RAPL 封装功耗、GPU 功耗与占用、NVIDIA 编解码占用
-- ZFS 池健康、容量、Scrub、数据集、ARC 命中率
+- ZFS 池健康、容量、Scrub、数据集、ARC 命中率与占用趋势
 - 每块硬盘的 SMART 关键属性、温度、通电时间、备用空间、历史记录
 - mdadm RAID 健康、成员数、重建进度、SSD 寿命
 - 25G 链路速率、光模块温度、TX/RX 光功率
@@ -69,7 +69,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | 告警 | 按严重程度排序的 SMART、ZFS、温度、电压、阵列、光模块告警 |
 | 处理器与内存 | 环形仪表、功耗、负载均值、频率、进程、交换空间、每核心负载、趋势图 |
 | 机器配置 | CPU、显卡、内存、主板、Debian、内核、ZFS、网卡、电压 |
-| ZFS 存储池 | 健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC |
+| ZFS 存储池 | 健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势 |
 | 温度与散热 | CPU / 独立显卡 / NVMe / RECC / 主板温度、风扇、UPS；硬盘温度只在硬盘详情 |
 
 > 硬盘温度仍保留在“硬盘健康”详情和温度告警中；温度与散热卡片不再重复显示“硬盘最高”。
@@ -93,7 +93,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | ZFS 池读写速度 | `/proc/spl/kstat/zfs/<pool>/iostats` 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 `objset-*` 的 `nread` / `nwritten`） |
 | ZFS 数据校验 / 错误 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
-| ARC 命中率 | `/proc/spl/kstat/zfs/arcstats` |
+| ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`，自动尝试 `-d sat` 等透传类型 |
 | mdadm | `/proc/mdstat`、`/sys/block/md*/md` |

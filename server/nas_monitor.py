@@ -366,6 +366,21 @@ def rate(hits, misses) -> float | None:
         return None
 
 
+def interval_hit_rate(previous, hits, misses) -> float | None:
+    """Hit rate for the interval between two cumulative arcstats samples."""
+    if previous is None or hits is None or misses is None:
+        return None
+    previous_hits, previous_misses = previous
+    try:
+        delta_hits = int(hits) - int(previous_hits)
+        delta_misses = int(misses) - int(previous_misses)
+    except (TypeError, ValueError):
+        return None
+    if delta_hits < 0 or delta_misses < 0:
+        return None
+    return rate(delta_hits, delta_misses)
+
+
 # ---------------------------------------------------------------------------
 # CPU, memory, uptime
 # ---------------------------------------------------------------------------
@@ -835,6 +850,30 @@ def merge_pools(fast_pools: list[dict], slow_pools: list[dict]) -> list[dict]:
                     pool[key] = cached[key]
         merged.append(pool)
     return merged
+
+
+class ArcHitRateTracker:
+    """Turn cumulative ZFS ARC hit/miss counters into per-interval hit rate."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._previous: tuple[int, int] | None = None
+
+    def sample(self, arc: dict) -> dict:
+        if not arc.get("available"):
+            return arc
+        hits = arc.get("hits")
+        misses = arc.get("misses")
+        with self._lock:
+            previous = self._previous
+            if hits is not None and misses is not None:
+                self._previous = (hits, misses)
+            interval = interval_hit_rate(previous, hits, misses)
+        if interval is None:
+            return arc
+        result = dict(arc)
+        result["intervalHitRate"] = interval
+        return result
 
 
 def normalize_device(path: str) -> str:
@@ -3274,6 +3313,7 @@ class Collector:
         self._rapl_tracker = RaplTracker()
         self._network_tracker = NetworkTracker()
         self._pool_io_tracker = PoolIoTracker()
+        self._arc_hit_tracker = ArcHitRateTracker()
         self._slow: dict = {"disks": None, "pools": [], "services": [], "mdArrays": [], "docker": {}, "system": {}, "ups": None, "completed": False}
         self._slow_attempt_at = 0.0
         self._slow_success_at = 0.0
@@ -3329,6 +3369,8 @@ class Collector:
                 "cpu": [item["cpu"] for item in history_items],
                 "memory": [item["memory"] for item in history_items],
                 "arc": [item["arc"] for item in history_items if item.get("arc") is not None],
+                "arcSize": [item["arcSize"] for item in history_items if item.get("arcSize") is not None],
+                "arcMax": [item["arcMax"] for item in history_items if item.get("arcMax") is not None],
                 "rx": [item["rx"] for item in history_items],
                 "tx": [item["tx"] for item in history_items],
             }
@@ -3371,7 +3413,7 @@ class Collector:
         sensors, fans, voltages, _ = collect_hwmon()
         gpu = collect_gpu()
         network = self._network_tracker.sample()
-        arc = collect_arc()
+        arc = self._arc_hit_tracker.sample(collect_arc())
         pools = collect_pools_fast()
         io_rates = self._pool_io_tracker.sample([pool.get("name") for pool in pools])
         for pool in pools:
@@ -3475,12 +3517,15 @@ class Collector:
             try:
                 fast = self._collect_fast()
                 now = time.time()
+                arc = fast.get("arc", {})
                 with self._history_lock:
                     self._history.append({
                         "t": now,
                         "cpu": fast["system"]["cpu"].get("usage"),
                         "memory": fast["system"]["memory"].get("percent"),
-                        "arc": fast.get("arc", {}).get("hitRate"),
+                        "arc": arc.get("intervalHitRate"),
+                        "arcSize": arc.get("sizeBytes"),
+                        "arcMax": arc.get("maxBytes"),
                         "rx": fast.get("network", {}).get("rxBps"),
                         "tx": fast.get("network", {}).get("txBps"),
                     })

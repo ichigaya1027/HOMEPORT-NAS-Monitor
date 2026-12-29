@@ -412,6 +412,29 @@
             </div>
           </div>
 
+          <div class="arc-chart-section" id="arcChartSection">
+            <div class="section-line">
+              <span>ARC 命中率与占用趋势</span>
+              <span class="muted" id="arcTrendWindow">近 5 分钟</span>
+            </div>
+            <div class="arc-charts">
+              <div class="arc-chart-block">
+                <div class="legend">
+                  <span class="legend-item"><i class="legend-dot legend-dot--arc-hit"></i>命中率</span>
+                  <span class="legend-item">最近 <strong id="arcHitNow">—</strong></span>
+                </div>
+                <div class="chart chart--arc" id="arcHitChart" role="img" aria-label="ARC 命中率趋势"></div>
+              </div>
+              <div class="arc-chart-block">
+                <div class="legend">
+                  <span class="legend-item"><i class="legend-dot legend-dot--arc-size"></i>占用</span>
+                  <span class="legend-item muted" id="arcUsedLimit">— / —</span>
+                </div>
+                <div class="chart chart--arc" id="arcSizeChart" role="img" aria-label="ARC 缓存占用趋势"></div>
+              </div>
+            </div>
+          </div>
+
           <div class="dataset-section">
             <div class="section-line">
               <span>数据集占用</span>

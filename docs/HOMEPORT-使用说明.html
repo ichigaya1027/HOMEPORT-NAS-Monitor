@@ -358,7 +358,7 @@ body {
 <li>CPU、GPU、HDD、NVMe、RECC 内存、主板温度</li>
 <li>主板 +3.3V / +5V / +12V / Vcore 电压</li>
 <li>CPU RAPL 封装功耗、GPU 功耗与占用、NVIDIA 编解码占用</li>
-<li>ZFS 池健康、容量、Scrub、数据集、ARC 命中率</li>
+<li>ZFS 池健康、容量、Scrub、数据集、ARC 命中率与占用趋势</li>
 <li>每块硬盘的 SMART 关键属性、温度、通电时间、备用空间、历史记录</li>
 <li>mdadm RAID 健康、成员数、重建进度、SSD 寿命</li>
 <li>25G 链路速率、光模块温度、TX/RX 光功率</li>
@@ -411,7 +411,7 @@ body {
 </tr>
 <tr>
 <td>ZFS 存储池</td>
-<td>健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC</td>
+<td>健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势</td>
 </tr>
 <tr>
 <td>温度与散热</td>
@@ -483,8 +483,8 @@ body {
 <td><code>zfs list -Hp</code></td>
 </tr>
 <tr>
-<td>ARC 命中率</td>
-<td><code>/proc/spl/kstat/zfs/arcstats</code></td>
+<td>ARC 命中率 / 占用</td>
+<td><code>/proc/spl/kstat/zfs/arcstats</code> 的 hits / misses 差分与 size / c_max</td>
 </tr>
 <tr>
 <td>硬盘列表</td>

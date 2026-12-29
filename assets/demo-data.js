@@ -15,6 +15,7 @@
     cpu: 23.4,
     mem: 38.2,
     arc: 97.8,
+    arcSize: 24 * 1024 ** 3,
     cpuTemp: 52,
     gpuTemp: 47,
     nvmeTemp: 46,
@@ -30,6 +31,8 @@
     cpu: [],
     memory: [],
     arc: [],
+    arcSize: [],
+    arcMax: [],
     rx: [],
     tx: []
   };
@@ -39,6 +42,8 @@
     history.cpu.push(round(clamp(23.4 + wave + (Math.random() - 0.5) * 3.2, 9, 46), 1));
     history.memory.push(round(clamp(38.2 + Math.sin(i / 7.1) * 1.9 + (Math.random() - 0.5) * 0.7, 33, 43), 1));
     history.arc.push(round(clamp(97.8 + Math.sin(i / 9) * 0.25 + (Math.random() - 0.5) * 0.12, 97.1, 98.4), 1));
+    history.arcSize.push(round(clamp(24 + Math.sin(i / 8) * 0.9 + (Math.random() - 0.5) * 0.3, 22.5, 25.5) * GiB, 0));
+    history.arcMax.push(32 * GiB);
     history.rx.push(round(clamp(2.42e6 + Math.sin(i / 4.6) * 8.4e5 + (Math.random() - 0.5) * 2.2e5, 2.2e5, 4.8e6), 0));
     history.tx.push(round(clamp(8.4e5 + Math.sin(i / 5.7 + 1.4) * 3.2e5 + (Math.random() - 0.5) * 1.1e5, 8e4, 1.8e6), 0));
   }
@@ -353,6 +358,7 @@
     state.cpu = round(walk(state.cpu, 5.6, 13, 42), 1);
     state.mem = round(walk(state.mem, 0.8, 35.8, 41.2), 1);
     state.arc = round(walk(state.arc, 0.18, 97.3, 98.3), 1);
+    state.arcSize = Math.round(walk(state.arcSize, 1.2 * 1024 ** 3, 22.5 * 1024 ** 3, 25.5 * 1024 ** 3));
     state.rx = round(walk(state.rx, 5.4e5, 2.4e5, 4.7e6), 0);
     state.tx = round(walk(state.tx, 2.4e5, 8e4, 1.8e6), 0);
     state.zfsRead = round(walk(state.zfsRead, 3.2e6, 2e5, 4.8e7), 0);
@@ -363,6 +369,8 @@
     history.cpu.push(state.cpu);
     history.memory.push(state.mem);
     history.arc.push(state.arc);
+    history.arcSize.push(state.arcSize);
+    history.arcMax.push(32 * GiB);
     history.rx.push(state.rx);
     history.tx.push(state.tx);
     Object.keys(history).forEach(function (key) {
@@ -371,7 +379,7 @@
 
     const totalMem = 64 * GiB;
     const usedMem = Math.round(totalMem * state.mem / 100);
-    const arcBytes = 24 * GiB;
+    const arcBytes = state.arcSize;
     const poolSize = 64 * TiB;
     const poolAlloc = 48.9 * TiB;
     const poolFree = poolSize - poolAlloc;
@@ -601,6 +609,8 @@
         cpu: history.cpu.slice(),
         memory: history.memory.slice(),
         arc: history.arc.slice(),
+        arcSize: history.arcSize.slice(),
+        arcMax: history.arcMax.slice(),
         rx: history.rx.slice(),
         tx: history.tx.slice()
       }

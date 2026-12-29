@@ -405,7 +405,7 @@
     snapshot.services = Array.isArray(snapshot.services) ? snapshot.services : [];
     snapshot.alerts = Array.isArray(snapshot.alerts) ? snapshot.alerts : [];
     snapshot.history = snapshot.history || {};
-    ["cpu", "memory", "arc", "rx", "tx"].forEach(function (key) {
+    ["cpu", "memory", "arc", "arcSize", "arcMax", "rx", "tx"].forEach(function (key) {
       snapshot.history[key] = Array.isArray(snapshot.history[key]) ? snapshot.history[key].filter(function (v) { return number(v) !== null; }).slice(-60) : [];
     });
 
@@ -1142,6 +1142,32 @@
     setText("arcMax", formatBytes(arc.maxBytes));
     setText("arcDataHit", number(arc.dataHitRate) === null ? "—" : formatPercent(arc.dataHitRate) + "%");
     setText("arcMetaHit", number(arc.metadataHitRate) === null ? "—" : formatPercent(arc.metadataHitRate) + "%");
+
+    renderArcTrend();
+  }
+
+  function renderArcTrend() {
+    const history = state.snapshot.history;
+    const arc = state.snapshot.storage.arc;
+    const hitValues = history.arc;
+    const sizeValues = history.arcSize;
+    const maxValues = history.arcMax;
+    const hitNow = hitValues.length ? hitValues[hitValues.length - 1] : number(arc.hitRate);
+    const sizeNow = sizeValues.length ? sizeValues[sizeValues.length - 1] : number(arc.sizeBytes);
+    const maxNow = maxValues.length ? maxValues[maxValues.length - 1] : number(arc.maxBytes);
+    setText("arcHitNow", hitNow === null ? "—" : formatPercent(hitNow) + "%");
+    setText("arcUsedLimit", formatBytes(sizeNow) + " / " + formatBytes(maxNow));
+    const minutes = Math.max(1, Math.round(state.refreshSeconds));
+    setText("arcTrendWindow", "近 " + minutes + " 分钟");
+
+    renderLineChart($("#arcHitChart"), [
+      { values: hitValues, color: "var(--violet)", fill: true }
+    ], { min: 0, max: 100, grid: [0.25, 0.5, 0.75], label: "ARC 命中率趋势" });
+
+    const sizeMax = Math.max(number(maxNow, 0) || 0, sizeValues.reduce(function (top, value) { return Math.max(top, number(value, 0) || 0); }, 0));
+    renderLineChart($("#arcSizeChart"), [
+      { values: sizeValues, color: "var(--blue)", fill: true }
+    ], { min: 0, max: sizeMax || 1, grid: [0.5], label: "ARC 缓存占用趋势" });
   }
 
   function scrubText(scan) {
@@ -1783,6 +1809,7 @@
             { values: state.snapshot.history.cpu, color: "var(--accent)", fill: true },
             { values: state.snapshot.history.memory, color: "var(--blue)", fill: false }
           ], { min: 0, max: 100, grid: [0.25, 0.5, 0.75], label: "CPU 与内存使用率趋势" });
+          renderArcTrend();
         }
       }, 150);
     });

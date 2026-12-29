@@ -245,6 +245,30 @@ class PoolIoTrackerTests(unittest.TestCase):
             self.assertIsNone(nas_monitor.parse_pool_iostats("arc_read_bytes 4 1\narc_write_bytes 4 2\n"))
 
 
+class ArcHitRateTests(unittest.TestCase):
+    def test_interval_rate_uses_counter_deltas(self):
+        self.assertEqual(nas_monitor.interval_hit_rate((100, 50), 190, 60), 90.0)
+        self.assertEqual(nas_monitor.interval_hit_rate((100, 50), 190, 50), 100.0)
+
+    def test_interval_rate_rejects_missing_or_reset_counters(self):
+        self.assertIsNone(nas_monitor.interval_hit_rate(None, 190, 60))
+        self.assertIsNone(nas_monitor.interval_hit_rate((100, 50), 90, 60))
+        self.assertIsNone(nas_monitor.interval_hit_rate((100, 50), None, 60))
+
+    def test_tracker_keeps_first_sample_and_derives_later_rate(self):
+        tracker = nas_monitor.ArcHitRateTracker()
+        first = tracker.sample({"available": True, "hitRate": 99.0, "hits": 100, "misses": 50})
+        self.assertEqual(first["hitRate"], 99.0)
+        self.assertNotIn("intervalHitRate", first)
+        second = tracker.sample({"available": True, "hitRate": 99.0, "hits": 190, "misses": 60})
+        self.assertEqual(second["hitRate"], 99.0)
+        self.assertEqual(second["intervalHitRate"], 90.0)
+
+    def test_tracker_ignores_unavailable_arc(self):
+        tracker = nas_monitor.ArcHitRateTracker()
+        self.assertEqual(tracker.sample({"available": False}), {"available": False})
+
+
 class PoolMergeTests(unittest.TestCase):
     def test_fast_values_override_cached_pool_details(self):
         fast_pools = [{
