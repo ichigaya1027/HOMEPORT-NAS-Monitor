@@ -161,6 +161,7 @@ sudo ethtool -m <iface>
 - `homeport-docker-acl.service` 只做一件事：给 `/run/docker.sock` 增加 `u:homeport-docker:rw` ACL
 - 代理只监听 `127.0.0.1:2377`
 - 代理默认只接受回环地址；`--host` 设为非回环时会拒绝启动，除非显式设置 `NAS_MONITOR_DOCKER_ALLOW_REMOTE=1`
+- 代理默认只接受回环主机名的 `Host` 头（`127.0.0.1` / `localhost` / `::1`），其它返回 403；设置 `NAS_MONITOR_DOCKER_ALLOW_REMOTE=1` 时按需放宽
 - 只允许 `GET /containers/json?all=1`
 - 只返回容器名称和状态，拒绝 start / stop / exec / logs 等路径
 
@@ -362,6 +363,8 @@ sudo nginx -t && sudo systemctl reload nginx
 
 **不要把 8090 或监控页直接暴露到公网。** 页面展示主机名、IP、硬盘序列号、温度、容量等信息，应该只在内网使用。
 
+> 示例配置假定 HOMEPORT 只监听 `127.0.0.1`。部署前请用 systemd drop-in 把 `--host` 改为 `127.0.0.1` 并确认局域网无法直连 8090；否则 Nginx 的 Basic Auth 和限流可以被绕过。示例已内置 `limit_except GET HEAD` 与 `client_max_body_size` 基线。
+
 启用 Basic Auth 时必须同时使用 HTTPS，否则密码会以明文传输。示例配置内置了按来源 IP 的轻量 `limit_req` 限流。
 
 ## 运行参数
@@ -383,6 +386,7 @@ sudo python3 server/nas_monitor.py \
 | `--smart-interval` | `30` | SMART / ZFS 数据集 / 服务等慢指标刷新秒数 |
 | `--storage-interval` | `30` | 通用存储空间扫描刷新秒数（在独立子进程中执行，不占用快采链路） |
 | `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
+| `--allowed-hosts` | 空（不校验） | 逗号分隔的 Host 头白名单；非白名单请求返回 403，也可用 `NAS_MONITOR_ALLOWED_HOSTS` |
 | `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom-webhook`） |
 
 自定义服务列表（`名称:unit` 或 `名称=unit`，逗号分隔）：
@@ -402,6 +406,7 @@ sudo NAS_MONITOR_SERVICES="SMB:smbd,NFS:nfs-server,Docker:docker,Plex:plexmedias
 - 异常持续时每 6 小时提醒一次，直到恢复；恢复时发送恢复通知
 - 每天 08:00 推送一条系统状态
 - 级别为“提示”的信息项不推送
+- SMART/ZFS 慢数据尚未就绪时，CPU/内存等快数据告警仍会立即推送，慢数据告警保持上次状态；每日状态会注明慢数据未就绪。长消息分片失败后从已发送位置续传，告警与每日状态使用独立退避
 
 地址属于凭据，安装脚本不会把它放进命令行参数或日志：
 

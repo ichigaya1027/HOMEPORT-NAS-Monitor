@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import http.server
 import json
 import os
@@ -1561,3 +1562,416 @@ class SlowCollectionIsolationTests(unittest.TestCase):
             slow = nas_monitor.Collector._collect_slow(collector, fast, [])
         self.assertEqual(fast["pools"][0]["errors"], "")
         self.assertEqual(slow["pools"][0]["errors"], "mutated")
+
+
+class NotifierDecouplingTests(unittest.TestCase):
+    URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123"
+
+    def _snapshot(self, smart_ready=True, alerts=None):
+        meta = fresh_meta()
+        meta["smartReady"] = smart_ready
+        return {
+            "meta": meta,
+            "system": {"cpu": {}, "memory": {}},
+            "storage": {},
+            "alerts": alerts or [],
+        }
+
+    def test_fast_alert_sent_while_smart_not_ready(self):
+        clock = [datetime(2026, 12, 30, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            notifier._send_notification = lambda content: sent.append(content) or True
+            notifier._process(self._snapshot(False, [{
+                "severity": "critical",
+                "title": "CPU 温度过高",
+                "detail": "当前 95°C",
+                "source": "THERMAL",
+                "key": "thermal:cpu",
+            }]))
+            self.assertTrue(sent)
+            self.assertIn("CPU 温度过高", sent[0])
+            self.assertIn("thermal:cpu", notifier._state["alerts"])
+
+    def test_slow_alerts_are_held_while_smart_not_ready(self):
+        clock = [datetime(2026, 12, 30, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            notifier._send_notification = lambda content: sent.append(content) or True
+            alert = {
+                "severity": "warning",
+                "title": "硬盘 sda SMART 异常",
+                "detail": "x",
+                "source": "SMART",
+                "key": "smart:disk:sda",
+            }
+            notifier._process(self._snapshot(True, [alert]))
+            self.assertEqual(len(sent), 1)
+            clock[0] += 60
+            notifier._process(self._snapshot(False, []))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("smart:disk:sda", notifier._state["alerts"])
+            self.assertNotIn("未知", notifier._state["alerts"]["smart:disk:sda"]["title"])
+
+    def test_daily_status_sent_while_smart_not_ready(self):
+        clock = [datetime(2026, 12, 30, 9, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=8,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            notifier._send_notification = lambda content: sent.append(content) or True
+            notifier._process(self._snapshot(False, []))
+            self.assertTrue(sent)
+            self.assertIn("每日状态", sent[0])
+            self.assertIn("尚未就绪", sent[0])
+            self.assertEqual(notifier._state["lastDaily"], "2026-12-30")
+
+    def test_chunk_retry_resumes_after_last_delivered_chunk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=Path(directory) / "notify-state.json",
+            )
+            calls = []
+
+            def fake_post(text):
+                calls.append(text)
+                return len(calls) != 2
+
+            notifier._post_text = fake_post
+            with mock.patch.object(
+                nas_monitor,
+                "_split_message",
+                return_value=["chunk1", "chunk2", "chunk3"],
+            ):
+                self.assertFalse(notifier._send_notification("full message"))
+                self.assertEqual(calls, ["chunk1", "chunk2"])
+                calls.clear()
+                notifier._post_text = lambda text: calls.append(text) or True
+                self.assertTrue(notifier._send_notification("full message"))
+                self.assertEqual(calls, ["chunk2", "chunk3"])
+
+    def test_alert_failure_does_not_block_daily_and_has_separate_retry(self):
+        clock = [datetime(2026, 12, 30, 9, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=8,
+                clock=lambda: clock[0],
+            )
+            calls = []
+
+            def sender(content):
+                calls.append(content)
+                return "异常告警" not in content
+
+            notifier._send_notification = sender
+            snapshot = self._snapshot(True, [{
+                "severity": "critical",
+                "title": "CPU 温度过高",
+                "detail": "当前 95°C",
+                "source": "THERMAL",
+                "key": "thermal:cpu",
+            }])
+            notifier._process(snapshot)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("异常告警", calls[0])
+            self.assertIn("每日状态", calls[1])
+            self.assertEqual(notifier._state["lastDaily"], "2026-12-30")
+            self.assertGreater(notifier._alert_retry_after, 0)
+            calls.clear()
+            clock[0] += 30
+            notifier._process(snapshot)
+            self.assertEqual(calls, [])
+
+    def test_process_retry_reuses_pending_message_and_resumes_chunks(self):
+        clock = [datetime(2026, 12, 30, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            posted = []
+
+            def fake_post(text):
+                posted.append(text)
+                return len(posted) != 2
+
+            notifier._post_text = fake_post
+            snapshot = self._snapshot(True, [{
+                "severity": "critical",
+                "title": "CPU 温度过高",
+                "detail": "当前 95°C",
+                "source": "THERMAL",
+                "key": "thermal:cpu",
+            }])
+            with mock.patch.object(
+                nas_monitor,
+                "_split_message",
+                return_value=["chunk1", "chunk2", "chunk3"],
+            ):
+                notifier._process(snapshot)
+                self.assertEqual(posted, ["chunk1", "chunk2"])
+                self.assertEqual(notifier._state["alerts"], {})
+                self.assertIsNotNone(notifier._pending_alert)
+                clock[0] += 60
+                posted.clear()
+                notifier._post_text = lambda text: posted.append(text) or True
+                notifier._process(snapshot)
+                self.assertEqual(posted, ["chunk2", "chunk3"])
+                self.assertIn("thermal:cpu", notifier._state["alerts"])
+                self.assertIsNone(notifier._pending_alert)
+
+
+class StandbyDiskCacheTests(unittest.TestCase):
+    @staticmethod
+    def _lsblk(*disks):
+        return json.dumps({
+            "blockdevices": [
+                {
+                    "name": name,
+                    "model": model,
+                    "serial": serial,
+                    "size": 1000,
+                    "type": "disk",
+                    "rota": 1,
+                    "tran": "sata",
+                }
+                for name, model, serial in disks
+            ]
+        })
+
+    def _collect(self, previous, current):
+        def command_path(name):
+            return "/usr/bin/" + name
+
+        with (
+            mock.patch.object(nas_monitor, "command_path", side_effect=command_path),
+            mock.patch.object(
+                nas_monitor,
+                "run",
+                return_value=(0, self._lsblk(*current), ""),
+            ),
+            mock.patch.object(nas_monitor, "read_smart", return_value={"standby": True}),
+        ):
+            return nas_monitor.collect_disks({}, previous_disks=previous, budget_seconds=5)
+
+    def test_standby_cache_matches_by_serial_after_device_rename(self):
+        previous = [
+            {"id": "sda", "serial": "SER-A", "model": "A", "temperature": 31,
+             "health": "PASSED", "smartAvailable": True},
+            {"id": "sdb", "serial": "SER-B", "model": "B", "temperature": 47,
+             "health": "PASSED", "smartAvailable": True},
+        ]
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        result = self._collect(
+            previous,
+            [("sda", "B", "SER-B"), ("sdb", "A", "SER-A")],
+        )
+        by_id = {disk["id"]: disk for disk in result}
+        self.assertEqual(by_id["sda"]["temperature"], 47)
+        self.assertEqual(by_id["sdb"]["temperature"], 31)
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
+    def test_standby_cache_is_not_reused_after_serial_changes(self):
+        previous = [
+            {"id": "sda", "serial": "SER-OLD", "model": "A", "temperature": 31,
+             "health": "PASSED", "smartAvailable": True},
+        ]
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        result = self._collect(previous, [("sda", "A", "SER-NEW")])
+        disk = result[0]
+        self.assertIsNone(disk["temperature"])
+        self.assertEqual(disk["health"], "UNKNOWN")
+        self.assertFalse(disk["smartAvailable"])
+        self.assertIn("待机", disk["smartError"])
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
+    def test_duplicate_serials_do_not_match_standby_cache(self):
+        previous = [
+            {"id": "sda", "serial": "DUP", "temperature": 31},
+            {"id": "sdb", "serial": "DUP", "temperature": 47},
+        ]
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        result = self._collect(previous, [("sda", "A", "DUP")])
+        self.assertIsNone(result[0]["temperature"])
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
+    def test_smart_type_cache_prunes_missing_devices_and_serial_changes(self):
+        nas_monitor._SMART_TYPE_CACHE.clear()
+        nas_monitor._SMART_TYPE_CACHE["/dev/sda"] = "sat"
+        nas_monitor._SMART_TYPE_CACHE["/dev/sdz"] = "sat"
+        previous = [
+            {"id": "sda", "serial": "SER-OLD", "model": "A", "temperature": 31},
+        ]
+        self._collect(previous, [("sda", "A", "SER-NEW")])
+        self.assertNotIn("/dev/sdz", nas_monitor._SMART_TYPE_CACHE)
+        self.assertNotIn("/dev/sda", nas_monitor._SMART_TYPE_CACHE)
+        nas_monitor._SMART_TYPE_CACHE.clear()
+
+
+class HostHeaderPolicyTests(unittest.TestCase):
+    class FakeCollector:
+        def get_snapshot(self, timeout=0.1):
+            return None
+
+    def test_host_normalization_and_allowlist(self):
+        self.assertEqual(nas_monitor.normalize_host_header("NAS.LAN:8090"), "nas.lan")
+        self.assertEqual(nas_monitor.normalize_host_header("[::1]:8090"), "::1")
+        allowed = nas_monitor.parse_allowed_hosts("nas.lan, 127.0.0.1:8090; localhost")
+        self.assertEqual(allowed, {"nas.lan", "127.0.0.1", "localhost"})
+        self.assertTrue(nas_monitor.host_header_allowed("nas.lan:8080", allowed))
+        self.assertFalse(nas_monitor.host_header_allowed("evil.example", allowed))
+        self.assertTrue(nas_monitor.host_header_allowed("evil.example", set()))
+
+    def test_monitor_host_whitelist(self):
+        server = nas_monitor.MonitorHTTPServer(
+            ("127.0.0.1", 0),
+            nas_monitor.MonitorHandler,
+            self.FakeCollector(),
+            allowed_hosts="nas.lan,127.0.0.1",
+        )
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/", headers={"Host": "evil.example"})
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 403)
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn.request("GET", "/", headers={"Host": "nas.lan"})
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 200)
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_docker_proxy_host_whitelist(self):
+        server = docker_proxy.LimitedThreadingHTTPServer(
+            ("127.0.0.1", 0), docker_proxy.ProxyHandler
+        )
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        port = server.server_address[1]
+        try:
+            with mock.patch.dict(os.environ, {"NAS_MONITOR_DOCKER_ALLOW_REMOTE": "0"}):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request("GET", "/health", headers={"Host": "evil.example"})
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(response.status, 403)
+                conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request("GET", "/health", headers={"Host": "127.0.0.1:%d" % port})
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(response.status, 200)
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+class NginxExampleTests(unittest.TestCase):
+    def test_example_blocks_direct_bypass(self):
+        text = (ROOT / "examples/nginx.conf").read_text(encoding="utf-8")
+        self.assertIn("20-listen-localhost.conf", text)
+        self.assertIn("limit_except GET HEAD", text)
+        self.assertIn("client_max_body_size", text)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("绕过", readme)
+
+
+class SsdTemperatureTests(unittest.TestCase):
+    def test_ssd_thresholds_and_severity(self):
+        self.assertEqual(nas_monitor.TEMP_LIMITS["ssd"], (60.0, 70.0))
+        self.assertEqual(nas_monitor.temperature_severity("ssd", 59), "ok")
+        self.assertEqual(nas_monitor.temperature_severity("ssd", 60), "warning")
+        self.assertEqual(nas_monitor.temperature_severity("ssd", 70), "critical")
+
+    def test_ssd_alerts_and_snapshot_severity(self):
+        snapshot = {
+            "meta": {"smartReady": True},
+            "storage": {"disks": [
+                {"id": "sdc", "type": "SSD", "temperature": 60},
+                {"id": "sdd", "type": "SSD", "temperature": 70},
+            ]},
+            "system": {"cpu": {}, "memory": {}, "gpu": None, "network": {}},
+            "thermal": {"sensors": [], "voltages": []},
+            "power": {},
+            "services": [],
+        }
+        alerts = nas_monitor.derive_alerts(snapshot)
+        keys = {(item["key"], item["severity"]) for item in alerts if item["key"].startswith("thermal:disk:")}
+        self.assertIn(("thermal:disk:sdc", "warning"), keys)
+        self.assertIn(("thermal:disk:sdd", "critical"), keys)
+
+        fast = {"system": {"cpu": {}, "memory": {}}, "arc": {}}
+        slow = {
+            "disks": [{"id": "sdc", "type": "SSD", "temperature": 60}],
+            "completed": True,
+        }
+        built = nas_monitor.build_snapshot(
+            fast, slow,
+            {"cpu": [], "memory": [], "arc": [], "arcSize": [], "arcMax": [], "rx": [], "tx": []},
+            1,
+        )
+        self.assertEqual(built["storage"]["disks"][0]["tempSeverity"], "warning")
+
+
+class FrontendLowRiskTests(unittest.TestCase):
+    def test_resize_redraws_network_rate_units_and_all_containers(self):
+        app = (ROOT / "assets/app.js").read_text(encoding="utf-8")
+        resize_index = app.index('window.addEventListener("resize"')
+        self.assertIn("renderNetwork();", app[resize_index:resize_index + 1500])
+        self.assertIn("KiB/s", app)
+        self.assertIn("MiB/s", app)
+        self.assertNotIn("containers.slice(0, 10)", app)
+        self.assertIn("containerState", app)
+        index = (ROOT / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("SMART 需要 root", index)
+        self.assertIn("CAP_SYS_RAWIO", index)
+
+    def test_arc_history_series_are_aligned(self):
+        items = [
+            {"cpu": 1, "memory": 2, "rx": 3, "tx": 4, "arc": None, "arcSize": 100, "arcMax": 200},
+            {"cpu": 2, "memory": 3, "rx": 4, "tx": 5, "arc": 50, "arcSize": 110, "arcMax": 200},
+        ]
+        series = nas_monitor.build_history_series(items)
+        self.assertEqual(series["arc"], [50])
+        self.assertEqual(series["arcSize"], [110])
+        self.assertEqual(series["arcMax"], [200])
+        self.assertEqual(len(series["cpu"]), 2)
+        self.assertEqual(len(series["memory"]), 2)

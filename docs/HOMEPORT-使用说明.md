@@ -151,6 +151,7 @@ SMART 编号以两位十六进制显示，例如 `05`、`0E`、`B8`、`C5`、`C7
 
 - CPU：80°C 警告，90°C 严重；GPU：80°C 警告，88°C 严重
 - HDD：46°C 警告，53°C 严重
+- SATA SSD：60°C 警告，70°C 严重
 - NVMe：70°C 警告，80°C 严重
 - RECC 内存：80°C 警告，85°C 严重
 - 光模块：65°C 警告，75°C 严重；RX 低于 -14 dBm 警告，低于 -18 dBm 严重
@@ -354,6 +355,7 @@ DeviceAllow=/dev/zfs rw
 - `homeport-docker-proxy.service` 以 `homeport-docker` 身份运行，`CapabilityBoundingSet` 为空
 - ACL 服务使用最小沙箱（`ProtectSystem=full`、空能力集）并跟随 `docker.socket` / `docker.service` 重启
 - 只监听 `127.0.0.1:2377`
+- 默认只接受回环主机名的 `Host` 头（`127.0.0.1` / `localhost` / `::1`），其它返回 403；设置 `NAS_MONITOR_DOCKER_ALLOW_REMOTE=1` 时放宽
 - 只允许 `GET /containers/json?all=1`
 - 只返回容器名称和状态
 - 拒绝 start / stop / exec / logs 等路径
@@ -449,6 +451,7 @@ sudo python3 server/nas_monitor.py \
 | `--smart-interval` | `30` | SMART/ZFS 详情/服务刷新秒数 |
 | `--storage-interval` | `30` | 通用存储空间扫描刷新秒数（独立子进程，不与快采链路耦合） |
 | `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
+| `--allowed-hosts` | 空（不校验） | 逗号分隔的 Host 头白名单；非白名单请求返回 403，也可用 `NAS_MONITOR_ALLOWED_HOSTS` |
 
 ## 9.3 企业微信机器人推送
 
@@ -459,6 +462,7 @@ sudo python3 server/nas_monitor.py \
 - 异常持续时每 6 小时提醒一次，恢复时推送一条恢复通知
 - 每天 08:00 推送一条系统状态；如果 8 点服务未运行，启动后会补发当天一条
 - 级别为“提示”的信息项不推送
+- SMART/ZFS 慢数据尚未就绪时，CPU/内存等快数据告警仍会立即推送，慢数据告警保持上次状态；每日状态会注明慢数据未就绪。长消息分片失败后从已发送位置续传，告警与每日状态使用独立退避
 
 首次配置可在运行 `sudo ./install.sh` 时按提示输入（不显示输入内容，留空跳过）。
 非交互或更换地址时，准备一个只含一行 Webhook URL 的 `600` 权限文件：
@@ -598,6 +602,7 @@ API 没有鉴权；不要在公网直接暴露。内网使用建议配合防火�
 ## 11.2 安全建议
 
 - 仅内网或 Tailscale 访问
+- 使用 `examples/nginx.conf` 反代时，必须先用 systemd drop-in 把主服务改为 `--host 127.0.0.1` 并封禁外部 8090，否则 Basic Auth 与限流可被绕过
 - 不将 8090、SSH、SMB 直接映射到公网
 - IPMI 放入独立管理 VLAN，不暴露公网
 - 修改 IPMI 默认密码，关闭未使用服务

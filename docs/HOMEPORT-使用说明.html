@@ -623,6 +623,7 @@ body {
 <ul>
 <li>CPU：80°C 警告，90°C 严重；GPU：80°C 警告，88°C 严重</li>
 <li>HDD：46°C 警告，53°C 严重</li>
+<li>SATA SSD：60°C 警告，70°C 严重</li>
 <li>NVMe：70°C 警告，80°C 严重</li>
 <li>RECC 内存：80°C 警告，85°C 严重</li>
 <li>光模块：65°C 警告，75°C 严重；RX 低于 -14 dBm 警告，低于 -18 dBm 严重</li>
@@ -789,6 +790,7 @@ DeviceAllow=/dev/zfs rw
 <li><code>homeport-docker-proxy.service</code> 以 <code>homeport-docker</code> 身份运行，<code>CapabilityBoundingSet</code> 为空</li>
 <li>ACL 服务使用最小沙箱（<code>ProtectSystem=full</code>、空能力集）并跟随 <code>docker.socket</code> / <code>docker.service</code> 重启</li>
 <li>只监听 <code>127.0.0.1:2377</code></li>
+<li>默认只接受回环主机名的 <code>Host</code> 头（<code>127.0.0.1</code> / <code>localhost</code> / <code>::1</code>），其它返回 403；设置 <code>NAS_MONITOR_DOCKER_ALLOW_REMOTE=1</code> 时放宽</li>
 <li>只允许 <code>GET /containers/json?all=1</code></li>
 <li>只返回容器名称和状态</li>
 <li>拒绝 start / stop / exec / logs 等路径</li>
@@ -918,6 +920,11 @@ getfacl -p /run/docker.sock
 <td><code>32</code></td>
 <td>最大并发 HTTP 连接数，超限返回 503</td>
 </tr>
+<tr>
+<td><code>--allowed-hosts</code></td>
+<td>空（不校验）</td>
+<td>逗号分隔的 Host 头白名单；非白名单请求返回 403，也可用 <code>NAS_MONITOR_ALLOWED_HOSTS</code></td>
+</tr>
 </tbody>
 </table>
 <h2 id="93-wecom">9.3 企业微信机器人推送</h2>
@@ -927,6 +934,7 @@ getfacl -p /run/docker.sock
 <li>异常持续时每 6 小时提醒一次，恢复时推送一条恢复通知</li>
 <li>每天 08:00 推送一条系统状态；如果 8 点服务未运行，启动后会补发当天一条</li>
 <li>级别为“提示”的信息项不推送</li>
+<li>SMART/ZFS 慢数据尚未就绪时，CPU/内存等快数据告警仍会立即推送，慢数据告警保持上次状态；每日状态会注明慢数据未就绪。长消息分片失败后从已发送位置续传，告警与每日状态使用独立退避</li>
 </ul>
 <p>首次配置可在运行 <code>sudo ./install.sh</code> 时按提示输入（不显示输入内容，留空跳过）。非交互或更换地址时，准备一个只含一行 Webhook URL 的 <code>600</code> 权限文件：</p>
 <pre><code class="language-bash">sudo env NAS_MONITOR_WECOM_WEBHOOK_FILE=/root/wecom-url.txt ./install.sh
@@ -1031,6 +1039,7 @@ journalctl -u homeport-docker-acl -u homeport-docker-proxy -n 50 --no-pager
 <h2 id="112">11.2 安全建议</h2>
 <ul>
 <li>仅内网或 Tailscale 访问</li>
+<li>使用 <code>examples/nginx.conf</code> 反代时，必须先用 systemd drop-in 把主服务改为 <code>--host 127.0.0.1</code> 并封禁外部 8090，否则 Basic Auth 与限流可被绕过</li>
 <li>不将 8090、SSH、SMB 直接映射到公网</li>
 <li>Docker 代理使用独立账户 + socket ACL，不加入 <code>docker</code> 组；不需要 Docker 监控时直接禁用代理</li>
 <li>IPMI 放入独立管理 VLAN，不暴露公网</li>

@@ -134,9 +134,9 @@
     if (value === null) return "—";
     const abs = Math.abs(value);
     if (abs < 1024) return Math.round(value) + " B/s";
-    if (abs < 1024 * 1024) return (value / 1024).toFixed(1) + " KB/s";
-    if (abs < 1024 * 1024 * 1024) return (value / 1024 / 1024).toFixed(value >= 10 * 1024 * 1024 ? 0 : 1) + " MB/s";
-    return (value / 1024 / 1024 / 1024).toFixed(2) + " GB/s";
+    if (abs < 1024 * 1024) return (value / 1024).toFixed(1) + " KiB/s";
+    if (abs < 1024 * 1024 * 1024) return (value / 1024 / 1024).toFixed(value >= 10 * 1024 * 1024 ? 0 : 1) + " MiB/s";
+    return (value / 1024 / 1024 / 1024).toFixed(2) + " GiB/s";
   }
 
   function formatPercent(value, digits) {
@@ -239,6 +239,7 @@
     cpu: [80, 90],
     gpu: [80, 88],
     hdd: [46, 53],
+    ssd: [60, 70],
     nvme: [70, 80],
     dimm: [80, 85]
   };
@@ -266,7 +267,7 @@
       if (severity === "warning") return "is-warm";
       return "";
     }
-    const kind = type === "NVMe" ? "nvme" : type === "HDD" ? "hdd" : null;
+    const kind = type === "NVMe" ? "nvme" : type === "HDD" ? "hdd" : type === "SSD" ? "ssd" : null;
     if (!kind) return "";
     const cls = tempClass(kind, value);
     return cls === "is-critical" ? "is-hot" : cls === "is-warning" ? "is-warm" : "";
@@ -1717,12 +1718,12 @@
       list.innerHTML = '<p class="disk-unavailable">当前没有容器。</p>';
       return;
     }
-    list.innerHTML = containers.slice(0, 10).map(function (item) {
-      const state = String(item.state || "unknown");
-      const label = { running: "运行", exited: "已停止", paused: "暂停", restarting: "重启", created: "已创建", dead: "停止" }[state] || state;
-      const dot = state === "running" ? "" : state === "paused" || state === "restarting" ? "is-paused" : "is-stopped";
-      return '<div class="docker-row"><span class="docker-dot ' + dot + '"></span><span class="docker-name">' + escapeHtml(item.name || "container") + '</span><span class="docker-pill ' + (state === "running" ? "is-running" : "") + '">' + escapeHtml(label) + "</span></div>";
-    }).join("") + (containers.length > 10 ? '<p class="disk-unavailable">另有 ' + (containers.length - 10) + " 个容器未显示。</p>" : "");
+    list.innerHTML = containers.map(function (item) {
+      const containerState = String(item.state || "unknown");
+      const label = { running: "运行", exited: "已停止", paused: "暂停", restarting: "重启", created: "已创建", dead: "停止" }[containerState] || containerState;
+      const dot = containerState === "running" ? "" : containerState === "paused" || containerState === "restarting" ? "is-paused" : "is-stopped";
+      return '<div class="docker-row"><span class="docker-dot ' + dot + '"></span><span class="docker-name">' + escapeHtml(item.name || "container") + '</span><span class="docker-pill ' + (containerState === "running" ? "is-running" : "") + '">' + escapeHtml(label) + "</span></div>";
+    }).join("");
   }
 
   function renderServices() {
@@ -1919,6 +1920,7 @@
             { values: state.snapshot.history.memory, color: "var(--blue)", fill: false }
           ], { min: 0, max: 100, grid: [0.25, 0.5, 0.75], label: "CPU 与内存使用率趋势" });
           renderArcTrend();
+          renderNetwork();
         }
       }, 150);
     });

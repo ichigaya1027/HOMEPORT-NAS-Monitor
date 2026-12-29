@@ -29,6 +29,36 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_CLIENTS = 16
 
 
+def normalize_host_header(value: str) -> str:
+    """Return the hostname part of a Host header (ports and brackets removed)."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end <= 1:
+            return ""
+        host = text[1:end]
+        rest = text[end + 1:]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return ""
+        return host
+    if text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        if port.isdigit():
+            return host
+    return text
+
+
+def host_header_allowed(value: str) -> bool:
+    host = normalize_host_header(value)
+    if not host:
+        return False
+    if os.environ.get("NAS_MONITOR_DOCKER_ALLOW_REMOTE") == "1":
+        return True
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 class UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, socket_path: str, timeout: float = 5.0) -> None:
         super().__init__("localhost", timeout=timeout)
@@ -65,6 +95,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if not host_header_allowed(self.headers.get("Host", "")):
+            self._json(403, {"error": "Host header not allowed"})
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             self._json(200, {"status": "ok", "version": VERSION})

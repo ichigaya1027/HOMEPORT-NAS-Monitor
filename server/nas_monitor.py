@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import mimetypes
 import os
@@ -43,7 +44,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,6 +65,13 @@ NOTIFY_DAILY_HOUR = 8
 NOTIFY_RETRY_SECONDS = 60
 NOTIFY_TEXT_LIMIT = 1900
 NOTIFY_SEVERITIES = ("warning", "critical")
+SLOW_ALERT_PREFIXES = (
+    "smart:disk:",
+    "zfs:pool:",
+    "storage:md:",
+    "ups:",
+    "thermal:disk:",
+)
 POOL_IO_KSTAT_ROOT = Path("/proc/spl/kstat/zfs")
 POOL_IO_IOSTAT_FIELDS = (
     "arc_read_bytes",
@@ -141,6 +149,30 @@ SMART_NON_NUMERIC_CODES = {
 # Remember which smartctl pass-through type worked, so USB bridges are not
 # probed with all four types on every SMART cycle.
 _SMART_TYPE_CACHE: dict[str, str] = {}
+_SMART_TYPE_CACHE_LOCK = threading.Lock()
+
+
+def smart_type_cache_get(device: str) -> str | None:
+    with _SMART_TYPE_CACHE_LOCK:
+        return _SMART_TYPE_CACHE.get(device)
+
+
+def smart_type_cache_set(device: str, device_type: str) -> None:
+    with _SMART_TYPE_CACHE_LOCK:
+        _SMART_TYPE_CACHE[device] = device_type
+
+
+def smart_type_cache_discard(device: str) -> None:
+    with _SMART_TYPE_CACHE_LOCK:
+        _SMART_TYPE_CACHE.pop(device, None)
+
+
+def smart_type_cache_prune(present_devices: set[str]) -> None:
+    """Drop cached pass-through types for devices that are no longer present."""
+    with _SMART_TYPE_CACHE_LOCK:
+        for device in list(_SMART_TYPE_CACHE):
+            if device not in present_devices:
+                _SMART_TYPE_CACHE.pop(device, None)
 
 # Single source for temperature alert levels. Frontend renders these severities
 # instead of keeping a second copy of the thresholds.
@@ -148,6 +180,7 @@ TEMP_LIMITS = {
     "cpu": (80.0, 90.0),
     "gpu": (80.0, 88.0),
     "hdd": (46.0, 53.0),
+    "ssd": (60.0, 70.0),
     "nvme": (70.0, 80.0),
     "dimm": (80.0, 85.0),
 }
@@ -183,6 +216,40 @@ def command_path(name: str) -> str | None:
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def normalize_host_header(value: str) -> str:
+    """Return the hostname part of a Host header (ports and brackets removed)."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end <= 1:
+            return ""
+        host = text[1:end]
+        rest = text[end + 1:]
+        if rest and not re.fullmatch(r":\d+", rest):
+            return ""
+        return host
+    if text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        if port.isdigit():
+            return host
+    return text
+
+
+def parse_allowed_hosts(value) -> set[str]:
+    if value is None:
+        return set()
+    items = re.split(r"[,;\s]+", value) if isinstance(value, str) else [str(item) for item in value]
+    return {host for host in (normalize_host_header(item) for item in items) if host}
+
+
+def host_header_allowed(host_header: str, allowed: set[str]) -> bool:
+    if not allowed:
+        return True
+    return normalize_host_header(host_header) in allowed
 
 
 def run(args: list[str], timeout: float = 4.0) -> tuple[int, str, str]:
@@ -1524,13 +1591,37 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
     if not disks:
         return []
 
+    previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
+    present_devices = {str(disk.get("device")) for disk in disks}
+    smart_type_cache_prune(present_devices)
+    # A different serial behind the same sdX name means the old pass-through
+    # hint no longer applies.
+    for disk in disks:
+        previous = previous_map.get(disk.get("id"))
+        if not previous:
+            continue
+        current_serial = str(disk.get("serial") or "").strip()
+        previous_serial = str(previous.get("serial") or "").strip()
+        if (current_serial or previous_serial) and current_serial != previous_serial:
+            smart_type_cache_discard(str(disk.get("device")))
+
+    previous_by_serial: dict[str, dict] = {}
+    previous_serial_counts: Counter = Counter()
+    for item in previous_disks or []:
+        if not isinstance(item, dict):
+            continue
+        serial = str(item.get("serial") or "").strip()
+        if not serial:
+            continue
+        previous_serial_counts[serial] += 1
+        previous_by_serial[serial] = item
+
     smartctl = command_path("smartctl")
     if not smartctl:
         for disk in disks:
             disk["smartError"] = "smartctl 未安装"
         return disks
 
-    previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
     deadline = time.monotonic() + max(2.0, budget_seconds)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(disks))) as executor:
         results = list(executor.map(lambda disk: read_smart(disk["device"], smartctl, deadline), disks))
@@ -1541,10 +1632,26 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
         "sparePercent", "spareThresholdPercent", "spareDelta", "wearPercent",
         "wearDelta", "criticalWarning",
     )
+    current_serial_counts: Counter = Counter()
+    for disk in disks:
+        serial = str(disk.get("serial") or "").strip()
+        if serial:
+            current_serial_counts[serial] += 1
     for disk, result in zip(disks, results):
         if result.get("standby"):
             disk["standby"] = True
-            previous = previous_map.get(disk.get("id"))
+            # Never inherit SMART data by sdX name alone: the device name can
+            # be reused by a different disk after hot-swap/reboot.
+            serial = str(disk.get("serial") or "").strip()
+            previous = None
+            if (
+                serial
+                and current_serial_counts.get(serial) == 1
+                and previous_serial_counts.get(serial) == 1
+            ):
+                candidate = previous_by_serial.get(serial)
+                if candidate and str(candidate.get("serial") or "").strip() == serial:
+                    previous = candidate
             if previous:
                 for key in smart_copy_keys:
                     if key in previous:
@@ -1658,7 +1765,7 @@ def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dic
         # Some USB bridges answer the default probe with JSON but no SMART
         # payload, so retry explicit pass-through types whenever data is absent.
         attempts.extend(["sat", "usbjmicron", "usbsunplus"])
-    cached_type = _SMART_TYPE_CACHE.get(device)
+    cached_type = smart_type_cache_get(device)
     if cached_type:
         attempts = [cached_type] + [item for item in attempts if item != cached_type]
 
@@ -1703,7 +1810,7 @@ def read_smart(device: str, smartctl: str, deadline: float | None = None) -> dic
                 last_message = message
             if smart_payload_has_data(parsed):
                 if device_type:
-                    _SMART_TYPE_CACHE[device] = device_type
+                    smart_type_cache_set(device, device_type)
                 break
         elif error:
             last_message = error.strip()
@@ -2439,13 +2546,23 @@ def derive_alerts(snapshot: dict) -> list[dict]:
         if temp is None:
             continue
         disk_type = str(disk.get("type") or "")
-        if disk_type == "HDD":
-            if temp >= 53:
-                alerts.append({"severity": "critical", "title": "硬盘 " + str(disk.get("id")) + " 温度过高", "detail": "当前 " + str(round(temp)) + "°C，请检查风道和硬盘散热。", "source": "THERMAL", "key": "thermal:disk:" + str(disk.get("id"))})
-            elif temp >= 46:
-                alerts.append({"severity": "warning", "title": "硬盘 " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL", "key": "thermal:disk:" + str(disk.get("id"))})
-        elif disk_type == "NVMe" and temp >= 70:
-            alerts.append({"severity": "critical" if temp >= 80 else "warning", "title": "NVMe " + str(disk.get("id")) + " 温度偏高", "detail": "当前 " + str(round(temp)) + "°C。", "source": "THERMAL", "key": "thermal:disk:" + str(disk.get("id"))})
+        disk_kind = {"HDD": "hdd", "NVMe": "nvme", "SSD": "ssd"}.get(disk_type)
+        severity = temperature_severity(disk_kind, temp)
+        if severity in ("warning", "critical"):
+            label = {"HDD": "硬盘", "NVMe": "NVMe", "SSD": "SSD"}.get(disk_type, "硬盘")
+            verdict = "过高" if severity == "critical" else "偏高"
+            detail = "当前 " + str(round(temp)) + "°C"
+            if disk_type == "HDD" and severity == "critical":
+                detail += "，请检查风道和硬盘散热。"
+            else:
+                detail += "。"
+            alerts.append({
+                "severity": severity,
+                "title": label + " " + str(disk.get("id")) + " 温度" + verdict,
+                "detail": detail,
+                "source": "THERMAL",
+                "key": "thermal:disk:" + str(disk.get("id")),
+            })
 
     for array in storage.get("mdArrays", []):
         health = str(array.get("health") or "").upper()
@@ -2527,6 +2644,11 @@ def _notifiable_alerts(snapshot: dict) -> dict[str, dict]:
             "source": source,
         }
     return active
+
+
+def _is_slow_alert_key(key: str) -> bool:
+    """Slow-channel alerts must not be judged before SMART/ZFS are ready."""
+    return str(key or "").startswith(SLOW_ALERT_PREFIXES)
 
 
 def _recovery_confirmed(key: str, snapshot: dict) -> bool:
@@ -2882,6 +3004,9 @@ def _format_daily_status(snapshot: dict, timestamp: float, active_alerts: dict |
     else:
         lines.append("UPS：未检测到")
 
+    if not meta.get("smartReady", True):
+        lines.append("注意：SMART/ZFS 尚未就绪，磁盘、存储池与阵列信息可能不完整。")
+
     return "\n".join(lines)
 
 
@@ -2998,7 +3123,12 @@ class Notifier:
         self._event = threading.Event()
         self._stop_event = threading.Event()
         self._pending_snapshot: dict | None = None
-        self._retry_after = 0.0
+        self._alert_retry_after = 0.0
+        self._daily_retry_after = 0.0
+        self._chunk_lock = threading.Lock()
+        self._chunk_progress: dict[str, int] = {}
+        self._pending_alert: tuple[str, dict] | None = None
+        self._pending_daily: tuple[str, str] | None = None
         self._save_failed = False
         self._thread = threading.Thread(target=self._run, name="homeport-notify", daemon=True)
 
@@ -3095,19 +3225,28 @@ class Notifier:
                 print("[notify] error:", type(exc).__name__, flush=True)
 
     def _process(self, snapshot: dict) -> None:
-        if not snapshot.get("meta", {}).get("smartReady"):
-            return
         now = float(self._clock())
-        if now < self._retry_after:
-            return
         meta = snapshot.get("meta") or {}
+        smart_ready = bool(meta.get("smartReady"))
         hostname = str(meta.get("hostname") or socket.gethostname())
-        current = _notifiable_alerts(snapshot)
+        current_all = _notifiable_alerts(snapshot)
         previous = {
             key: item for key, item in (self._state.get("alerts") or {}).items()
             if isinstance(item, dict)
         }
-        current_with_since = {}
+        current_with_since: dict[str, dict] = {}
+        if not smart_ready:
+            # Keep slow-channel alerts exactly as previously seen while the
+            # slow collector is still warming; fast alerts keep flowing.
+            for key, item in previous.items():
+                if _is_slow_alert_key(key):
+                    current_with_since[key] = dict(item)
+            current = {
+                key: item for key, item in current_all.items()
+                if not _is_slow_alert_key(key)
+            }
+        else:
+            current = current_all
         for key, item in current.items():
             entry = dict(item)
             since = as_float((previous.get(key) or {}).get("since"))
@@ -3148,42 +3287,79 @@ class Notifier:
             mode = "recovery"
 
         if mode is not None:
-            recovered = [
-                {
-                    **dict(item),
-                    "title": item.get("baseTitle") or item.get("title"),
-                }
-                for key, item in previous.items()
-                if key not in current_with_since
-            ]
-            content = _format_alert_message(
-                hostname, current_with_since, recovered, mode, now, self._repeat_seconds
-            )
-            if not self._send_notification(content):
-                self._retry_after = now + self._retry_seconds
-                return
-            self._state["alerts"] = current_with_since
-            self._state["lastAlertSent"] = now
-            self._save_state()
+            if now >= self._alert_retry_after:
+                if self._pending_alert is not None:
+                    content, delivered_alerts = self._pending_alert
+                else:
+                    recovered = [
+                        {
+                            **dict(item),
+                            "title": item.get("baseTitle") or item.get("title"),
+                        }
+                        for key, item in previous.items()
+                        if key not in current_with_since
+                    ]
+                    content = _format_alert_message(
+                        hostname, current_with_since, recovered, mode, now, self._repeat_seconds
+                    )
+                    delivered_alerts = current_with_since
+                if self._send_notification(content):
+                    self._pending_alert = None
+                    self._state["alerts"] = delivered_alerts
+                    self._state["lastAlertSent"] = now
+                    self._alert_retry_after = 0.0
+                    self._save_state()
+                else:
+                    self._pending_alert = (content, delivered_alerts)
+                    self._alert_retry_after = now + self._retry_seconds
         else:
             # Keep the latest alert text for the next reminder or recovery.
+            self._pending_alert = None
             self._state["alerts"] = current_with_since
 
         local = time.localtime(now)
         today = time.strftime("%Y-%m-%d", local)
-        if local.tm_hour >= self._daily_hour and self._state.get("lastDaily") != today:
-            content = _format_daily_status(snapshot, now, current_with_since)
+        if (
+            local.tm_hour >= self._daily_hour
+            and self._state.get("lastDaily") != today
+            and now >= self._daily_retry_after
+        ):
+            if self._pending_daily is not None and self._pending_daily[1] == today:
+                content = self._pending_daily[0]
+            else:
+                content = _format_daily_status(snapshot, now, current_with_since)
             if self._send_notification(content):
+                self._pending_daily = None
                 self._state["lastDaily"] = today
+                self._daily_retry_after = 0.0
                 self._save_state()
             else:
-                self._retry_after = now + self._retry_seconds
+                self._pending_daily = (content, today)
+                self._daily_retry_after = now + self._retry_seconds
 
     def _send_notification(self, content: str) -> bool:
-        for chunk in _split_message(content):
-            if not self._post_text(chunk):
+        chunks = _split_message(content)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        with self._chunk_lock:
+            start = self._chunk_progress.get(digest, 0)
+        start = max(0, min(int(start), len(chunks)))
+        for index in range(start, len(chunks)):
+            if not self._post_text(chunks[index]):
+                self._remember_chunk_progress(digest, index)
                 return False
+            self._remember_chunk_progress(digest, index + 1)
+        with self._chunk_lock:
+            self._chunk_progress.pop(digest, None)
         return True
+
+    def _remember_chunk_progress(self, digest: str, index: int) -> None:
+        with self._chunk_lock:
+            # Re-insert so the active message stays newest when trimming.
+            self._chunk_progress.pop(digest, None)
+            self._chunk_progress[digest] = index
+            while len(self._chunk_progress) > 8:
+                oldest = next(iter(self._chunk_progress))
+                self._chunk_progress.pop(oldest, None)
 
     def _post_text(self, content: str) -> bool:
         return _post_wecom_text(self._webhook, content)
@@ -3212,6 +3388,25 @@ def summarize_smart(disks: list[dict]) -> dict:
         else:
             summary["unknown"] += 1
     return summary
+
+
+def build_history_series(items: list[dict]) -> dict:
+    """Build aligned history series for the dashboard charts."""
+    arc_points = [
+        item for item in items
+        if item.get("arc") is not None
+        and item.get("arcSize") is not None
+        and item.get("arcMax") is not None
+    ]
+    return {
+        "cpu": [item.get("cpu") for item in items],
+        "memory": [item.get("memory") for item in items],
+        "arc": [item.get("arc") for item in arc_points],
+        "arcSize": [item.get("arcSize") for item in arc_points],
+        "arcMax": [item.get("arcMax") for item in arc_points],
+        "rx": [item.get("rx") for item in items],
+        "tx": [item.get("tx") for item in items],
+    }
 
 
 def build_snapshot(
@@ -3284,7 +3479,11 @@ def build_snapshot(
     for sensor in sensors:
         sensor["severity"] = temperature_severity(sensor.get("kind"), sensor.get("value"))
     for disk in disks:
-        disk_kind = "nvme" if disk.get("type") == "NVMe" else "hdd" if disk.get("type") == "HDD" else None
+        disk_kind = {
+            "NVMe": "nvme",
+            "HDD": "hdd",
+            "SSD": "ssd",
+        }.get(str(disk.get("type") or ""))
         disk["tempSeverity"] = temperature_severity(disk_kind, disk.get("temperature"))
 
     all_temps = [item.get("value") for item in sensors if item.get("value") is not None]
@@ -3628,15 +3827,7 @@ class Collector:
         with self._publish_lock:
             with self._history_lock:
                 history_items = list(self._history)
-            history = {
-                "cpu": [item["cpu"] for item in history_items],
-                "memory": [item["memory"] for item in history_items],
-                "arc": [item["arc"] for item in history_items if item.get("arc") is not None],
-                "arcSize": [item["arcSize"] for item in history_items if item.get("arcSize") is not None],
-                "arcMax": [item["arcMax"] for item in history_items if item.get("arcMax") is not None],
-                "rx": [item["rx"] for item in history_items],
-                "tx": [item["tx"] for item in history_items],
-            }
+            history = build_history_series(history_items)
             with self._slow_lock:
                 freshness = {
                     "fastAt": iso_at(fast_at or time.time()),
@@ -3955,6 +4146,10 @@ class MonitorHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
 
+    def _host_allowed(self) -> bool:
+        allowed = getattr(self.server, "allowed_hosts", None) or set()
+        return host_header_allowed(self.headers.get("Host", ""), allowed)
+
     def _static(self, path: str) -> None:
         if path in ("", "/"):
             path = "/index.html"
@@ -4003,6 +4198,9 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self._send(200, body, content_type, {"Cache-Control": cache, "Content-Security-Policy": csp})
 
     def do_GET(self) -> None:
+        if not self._host_allowed():
+            self._json(403, {"error": "Host header not allowed"})
+            return
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         if "\x00" in path:
@@ -4040,9 +4238,17 @@ class MonitorHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address, handler, collector: Collector, max_clients: int = MAX_CLIENTS):
+    def __init__(
+        self,
+        address,
+        handler,
+        collector: Collector,
+        max_clients: int = MAX_CLIENTS,
+        allowed_hosts=None,
+    ):
         self.collector = collector
         self._client_slots = threading.BoundedSemaphore(max(1, int(max_clients)))
+        self.allowed_hosts = parse_allowed_hosts(allowed_hosts)
         super().__init__(address, handler)
 
     def process_request(self, request, client_address) -> None:
@@ -4083,6 +4289,11 @@ def main() -> None:
     parser.add_argument("--smart-interval", type=int, default=DEFAULT_SMART_INTERVAL, help="SMART/ZFS detail refresh interval in seconds")
     parser.add_argument("--storage-interval", type=int, default=DEFAULT_STORAGE_INTERVAL, help="storage scan refresh interval in seconds")
     parser.add_argument("--max-clients", type=int, default=MAX_CLIENTS, help="maximum concurrent HTTP clients")
+    parser.add_argument(
+        "--allowed-hosts",
+        default=os.environ.get("NAS_MONITOR_ALLOWED_HOSTS", ""),
+        help="comma-separated Host header allowlist; empty disables the check",
+    )
     parser.add_argument("--test-notify", action="store_true", help="send a WeCom test message and exit")
     args = parser.parse_args()
 
@@ -4106,7 +4317,14 @@ def main() -> None:
         storage_interval=args.storage_interval,
     )
     collector.start()
-    server = MonitorHTTPServer((args.host, args.port), MonitorHandler, collector, args.max_clients)
+    allowed_hosts = parse_allowed_hosts(args.allowed_hosts)
+    server = MonitorHTTPServer(
+        (args.host, args.port),
+        MonitorHandler,
+        collector,
+        args.max_clients,
+        allowed_hosts=allowed_hosts,
+    )
 
     def shutdown(_signum=None, _frame=None):
         threading.Thread(target=server.shutdown, name="homeport-shutdown", daemon=True).start()
@@ -4119,6 +4337,8 @@ def main() -> None:
     print("  dashboard: http://%s:%d/" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, args.port), flush=True)
     print("  api:       http://%s:%d/api/status" % ("127.0.0.1" if host in ("0.0.0.0", "::") else host, args.port), flush=True)
     print("  interval:  %ss fast / %ss SMART / %ss storage" % (args.interval, args.smart_interval, args.storage_interval), flush=True)
+    if allowed_hosts:
+        print("  hosts:     " + ", ".join(sorted(allowed_hosts)), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
