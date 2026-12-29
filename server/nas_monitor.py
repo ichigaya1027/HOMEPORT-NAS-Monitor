@@ -3370,6 +3370,44 @@ def storage_scan_command() -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("storage_scan.py"))]
 
 
+_STORAGE_CHILD_LOCK = threading.Lock()
+_STORAGE_CHILDREN_ACTIVE = 0
+
+
+def _storage_child_started() -> None:
+    global _STORAGE_CHILDREN_ACTIVE
+    with _STORAGE_CHILD_LOCK:
+        _STORAGE_CHILDREN_ACTIVE += 1
+
+
+def _storage_child_reaped() -> None:
+    global _STORAGE_CHILDREN_ACTIVE
+    with _STORAGE_CHILD_LOCK:
+        _STORAGE_CHILDREN_ACTIVE = max(0, _STORAGE_CHILDREN_ACTIVE - 1)
+
+
+def storage_scan_children_active() -> int:
+    """Number of scan children that have not been waited for yet."""
+    with _STORAGE_CHILD_LOCK:
+        return _STORAGE_CHILDREN_ACTIVE
+
+
+def _reap_storage_child(proc) -> None:
+    try:
+        proc.wait()
+    finally:
+        _storage_child_reaped()
+
+
+def _close_process_streams(proc) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        try:
+            if stream is not None:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+
+
 def run_storage_scan(
     payload: dict,
     timeout: float = STORAGE_SCAN_TIMEOUT,
@@ -3396,6 +3434,7 @@ def run_storage_scan(
         )
     except OSError as exc:
         return None, "无法启动存储扫描进程：" + str(exc)[:200]
+    _storage_child_started()
     try:
         out, err = proc.communicate(input=data, timeout=max(0.5, float(timeout)))
     except subprocess.TimeoutExpired:
@@ -3403,14 +3442,32 @@ def run_storage_scan(
             proc.kill()
         except OSError:
             pass
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
-        threading.Thread(target=proc.wait, name="homeport-storage-reap", daemon=True).start()
+        _close_process_streams(proc)
+        # Keep the "child still alive" counter until wait() actually returns:
+        # a process stuck in an uninterruptible kernel wait must block the
+        # next scan, otherwise one bad mount would accumulate a child every
+        # interval.
+        threading.Thread(
+            target=_reap_storage_child,
+            args=(proc,),
+            name="homeport-storage-reap",
+            daemon=True,
+        ).start()
         return None, "存储扫描超时（%.0f 秒），已终止子进程" % float(timeout)
+    except Exception as exc:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        _close_process_streams(proc)
+        threading.Thread(
+            target=_reap_storage_child,
+            args=(proc,),
+            name="homeport-storage-reap",
+            daemon=True,
+        ).start()
+        return None, "存储扫描执行失败：" + type(exc).__name__ + ": " + str(exc)[:200]
+    _storage_child_reaped()
     if proc.returncode != 0:
         detail = (err or b"").decode("utf-8", "replace").strip().replace("\n", " ")[:300]
         return None, "存储扫描失败" + (("：" + detail) if detail else "（退出码 " + str(proc.returncode) + "）")
@@ -3444,6 +3501,10 @@ class StorageScanState:
     def due(self, now: float) -> bool:
         with self._lock:
             if self._inflight:
+                return False
+            if storage_scan_children_active() > 0:
+                # A previously killed child has still not exited; do not
+                # launch another one and let stuck processes accumulate.
                 return False
             if self._last_attempt_at is None:
                 return True

@@ -1279,6 +1279,35 @@ class StorageIsolationTests(unittest.TestCase):
         self.assertIsNone(usage)
         self.assertIn("超时", error)
         self.assertLess(elapsed, 4.0)
+        deadline = time.monotonic() + 3
+        while nas_monitor.storage_scan_children_active() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(nas_monitor.storage_scan_children_active(), 0)
+
+    def test_normal_and_error_children_are_reaped(self):
+        for script in (
+            "print('{}')",
+            "import sys; sys.stderr.write('boom'); sys.exit(2)",
+        ):
+            with mock.patch.object(
+                nas_monitor,
+                "storage_scan_command",
+                return_value=[sys.executable, "-c", script],
+            ):
+                nas_monitor.run_storage_scan({}, timeout=5)
+            self.assertEqual(nas_monitor.storage_scan_children_active(), 0)
+
+    def test_unreaped_child_blocks_next_scan(self):
+        nas_monitor._storage_child_started()
+        try:
+            state = nas_monitor.StorageScanState(interval=30)
+            state.begin(100.0)
+            state.finish(None, "timeout", 100.0)
+            self.assertFalse(state.due(101.0))
+            self.assertFalse(state.due(200.0))
+        finally:
+            nas_monitor._storage_child_reaped()
+        self.assertTrue(state.due(200.0))
 
     def test_child_error_is_reported(self):
         with mock.patch.object(
@@ -1309,7 +1338,27 @@ class StorageIsolationTests(unittest.TestCase):
         self.assertEqual(status["status"], "error")
         self.assertTrue(status["stale"])
         self.assertEqual(status["error"], "扫描超时")
-        self.assertIsNotNone(status["lastSuccessAt"])
+        self.assertEqual(status["lastSuccessAt"], nas_monitor.iso_at(1000.0))
+
+    def test_recovery_clears_error_and_updates_success_time(self):
+        state = nas_monitor.StorageScanState(interval=30)
+        state.begin(1000.0)
+        state.finish({"totalBytes": 10, "objects": []}, None, 1000.0)
+        state.begin(1030.0)
+        state.finish(None, "timeout", 1030.0)
+        usage, status = state.snapshot(1031.0)
+        self.assertEqual(status["lastSuccessAt"], nas_monitor.iso_at(1000.0))
+        self.assertTrue(status["stale"])
+        self.assertEqual(status["error"], "timeout")
+
+        state.begin(1060.0)
+        state.finish({"totalBytes": 20, "objects": []}, None, 1060.0)
+        usage, status = state.snapshot(1061.0)
+        self.assertEqual(usage["totalBytes"], 20)
+        self.assertEqual(status["status"], "ok")
+        self.assertIsNone(status["error"])
+        self.assertFalse(status["stale"])
+        self.assertEqual(status["lastSuccessAt"], nas_monitor.iso_at(1060.0))
 
     def test_snapshot_exposes_storage_scan_status(self):
         fast = {
