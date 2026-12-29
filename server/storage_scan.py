@@ -154,6 +154,46 @@ def discover_zfs_pools() -> list[dict]:
     return pools
 
 
+def discover_zfs_dataset_usage(pool_names: list[str] | None = None) -> dict[str, dict]:
+    """Read root dataset used/avail per pool for user-usable capacity.
+
+    ``zpool list size`` includes pool-level slop/reserve that users cannot
+    allocate.  ZFS dataset ``used + available`` excludes that reserved space
+    and matches what ``df`` / fnOS report.  Only the pool's root dataset
+    (depth 0) is needed; child datasets all share the same pool capacity.
+    """
+    zfs = _command("zfs")
+    if not zfs:
+        return {}
+    args = [zfs, "list", "-Hp", "-o", "name,used,avail", "-t", "filesystem"]
+    if pool_names:
+        args.extend(["-r", *pool_names])
+    else:
+        args.extend(["-d", "0"])
+    code, output, _ = _run(args, timeout=4)
+    if code != 0:
+        return {}
+    usage: dict[str, dict] = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        name = parts[0]
+        pool_name = name.split("/", 1)[0]
+        depth = name.count("/")
+        current = usage.get(pool_name)
+        # Only the shallowest dataset (the pool root when it exists) holds
+        # the whole pool's capacity; never sum child datasets separately.
+        if current is None or depth < current["depth"]:
+            usage[pool_name] = {
+                "rootDataset": name,
+                "usedBytes": _to_int(parts[1]),
+                "availableBytes": _to_int(parts[2]),
+                "depth": depth,
+            }
+    return usage
+
+
 def filesystem_identity(mount: dict) -> tuple[tuple[str, str], dict] | None:
     """Return a stable identity key and metadata for one mount record.
 
@@ -228,6 +268,7 @@ def build_storage_usage(
     zfs_pools: list[dict] | None,
     statfs=None,
     diagnostics: list[dict] | None = None,
+    zfs_dataset_usage: dict[str, dict] | None = None,
 ) -> dict:
     """Turn mount records plus ZFS capacity into one deduplicated usage model."""
     statfs = statfs or os.statvfs
@@ -278,8 +319,26 @@ def build_storage_usage(
             })
             continue
 
-        total = _to_int(pool.get("sizeBytes"))
+        pool_size = _to_int(pool.get("sizeBytes"))
         used = _to_int(pool.get("allocBytes"))
+        dataset = (zfs_dataset_usage or {}).get(name) or {}
+        dataset_used = _to_int(dataset.get("usedBytes"))
+        dataset_available = _to_int(dataset.get("availableBytes"))
+        if dataset_used is not None and dataset_available is not None and dataset_used + dataset_available > 0:
+            # User-usable capacity: excludes pool-level slop/reserve.
+            total = dataset_used + dataset_available
+            used = dataset_used
+            available = dataset_available
+        else:
+            # Fallback: zpool size minus the 1/32 slop reserve.  zpool free
+            # still includes unreachable reserve, so derive usable free from
+            # size minus alloc minus slop.
+            total = pool_size
+            available = _to_int(pool.get("freeBytes"))
+            if pool_size is not None and used is not None:
+                slop = pool_size // 32
+                total = max(pool_size - slop, used)
+                available = max(total - used, 0)
         health = str(pool.get("health") or "").upper()
         if health and health not in ZFS_HEALTHY_STATES:
             diagnostics.append({
@@ -304,7 +363,7 @@ def build_storage_usage(
             fs_type="zfs",
             total=total,
             used=used,
-            available=_to_int(pool.get("freeBytes")),
+            available=available,
             identity=identity,
             mountpoints=pool_mountpoints,
             source="zpool:" + name,
@@ -445,10 +504,13 @@ def build_storage_usage(
         total_blocks = int(getattr(chosen_stat, "f_blocks", 0) or 0)
         free_blocks = int(getattr(chosen_stat, "f_bfree", 0) or 0)
         available_blocks = int(getattr(chosen_stat, "f_bavail", 0) or 0)
-        total = total_blocks * block_size
+        raw_total = total_blocks * block_size
         used = (total_blocks - free_blocks) * block_size
         available = available_blocks * block_size
-        if total <= 0:
+        # Total is the user-usable capacity: root-only reserved blocks
+        # (f_bfree - f_bavail) are excluded, so used + available == total.
+        total = used + available
+        if raw_total <= 0 or total <= 0:
             diagnostics.append({
                 "code": "invalid-capacity",
                 "detail": "文件系统报告的总容量为 0，已跳过",
@@ -506,9 +568,11 @@ def scan_storage(
             })
     if zfs_pools is None:
         zfs_pools = discover_zfs_pools()
+    zfs_dataset_usage = discover_zfs_dataset_usage()
     return build_storage_usage(
         parse_mountinfo(mountinfo_text),
         zfs_pools,
         statfs=statfs,
         diagnostics=diagnostics,
+        zfs_dataset_usage=zfs_dataset_usage,
     )

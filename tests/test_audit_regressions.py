@@ -665,12 +665,13 @@ class StorageScanTests(unittest.TestCase):
         stats.f_bavail = available if available is not None else total - used
         return stats
 
-    def _scan(self, mounts, pools=None, stats=None):
+    def _scan(self, mounts, pools=None, stats=None, zfs_usage=None):
         stats = stats or {}
         return storage_scan.build_storage_usage(
             mounts,
             pools or [],
             statfs=lambda target: stats.get(target, self._stat(0, 0)),
+            zfs_dataset_usage=zfs_usage,
         )
 
     def test_system_root_and_efi_excluded_but_data_fs_on_system_disk_kept(self):
@@ -711,9 +712,11 @@ class StorageScanTests(unittest.TestCase):
             self._mount("/vol1", "/dev/sdb1", "zfs_member", "8:17"),
         ]
         pools = [{"name": "tank", "sizeBytes": 5000, "allocBytes": 1200, "freeBytes": 3800, "health": "ONLINE"}]
-        result = self._scan(mounts, pools=pools, stats={"tank": self._stat(9999, 9999)})
+        zfs_usage = {"tank": {"rootDataset": "tank", "usedBytes": 1200, "availableBytes": 3800}}
+        result = self._scan(mounts, pools=pools, stats={"tank": self._stat(9999, 9999)}, zfs_usage=zfs_usage)
         self.assertEqual(result["totalBytes"], 5000)
         self.assertEqual(result["usedBytes"], 1200)
+        self.assertEqual(result["freeBytes"], 3800)
         self.assertEqual(result["objectCount"], 1)
         self.assertEqual(result["objects"][0]["kind"], "zfs")
         self.assertEqual(result["objects"][0]["mountpoints"], ["/vol2", "/vol2/data"])
@@ -762,6 +765,34 @@ class StorageScanTests(unittest.TestCase):
         self.assertEqual(result["totalBytes"], 0)
         self.assertTrue(any(item["code"] == "zfs-unhealthy" for item in result["diagnostics"]))
 
+    def test_zfs_pool_total_excludes_pool_reserve(self):
+        # Pool size 1000, dataset used 200 + avail 700: user-usable total is
+        # 900, not the zpool size 1000 (1/32 slop reserve stays unavailable).
+        pools = [{"name": "tank", "sizeBytes": 1000, "allocBytes": 200, "freeBytes": 800, "health": "ONLINE"}]
+        zfs_usage = {"tank": {"rootDataset": "tank", "usedBytes": 200, "availableBytes": 700}}
+        result = self._scan([], pools=pools, stats={}, zfs_usage=zfs_usage)
+        self.assertEqual(result["totalBytes"], 900)
+        self.assertEqual(result["usedBytes"], 200)
+        self.assertEqual(result["freeBytes"], 700)
+        self.assertEqual(result["usedPercent"], 22.2)
+
+    def test_zfs_fallback_subtracts_pool_slop(self):
+        # Without dataset details, the pool-level slop (1/32) is removed.
+        pools = [{"name": "tank", "sizeBytes": 3200, "allocBytes": 400, "freeBytes": 2800, "health": "ONLINE"}]
+        result = self._scan([], pools=pools, stats={})
+        self.assertEqual(result["totalBytes"], 3100)
+        self.assertEqual(result["freeBytes"], 2700)
+
+    def test_filesystem_total_excludes_root_reserved_blocks(self):
+        # f_bfree - f_bavail is root-only reserve and must not be included.
+        stats = {"/vol": self._stat(1000, 300, available=200)}
+        mounts = [self._mount("/vol", "/dev/sdb1", "ext4", "8:17")]
+        result = self._scan(mounts, stats=stats)
+        self.assertEqual(result["totalBytes"], 500)
+        self.assertEqual(result["usedBytes"], 300)
+        self.assertEqual(result["freeBytes"], 200)
+        self.assertEqual(result["objects"][0]["availableBytes"], 200)
+
     def test_mountinfo_parser_handles_optional_fields_and_escapes(self):
         text = (
             "30 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n"
@@ -789,8 +820,13 @@ class StorageScanTests(unittest.TestCase):
             {"name": "rpool", "sizeBytes": 1000, "allocBytes": 200, "freeBytes": 800, "health": "ONLINE"},
             {"name": "tank", "sizeBytes": 5000, "allocBytes": 300, "freeBytes": 4700, "health": "ONLINE"},
         ]
-        result = self._scan(mounts, pools=pools, stats={})
+        zfs_usage = {
+            "rpool": {"rootDataset": "rpool", "usedBytes": 200, "availableBytes": 800},
+            "tank": {"rootDataset": "tank", "usedBytes": 300, "availableBytes": 4700},
+        }
+        result = self._scan(mounts, pools=pools, stats={}, zfs_usage=zfs_usage)
         self.assertEqual(result["totalBytes"], 5000)
+        self.assertEqual(result["freeBytes"], 4700)
         self.assertEqual([item["name"] for item in result["objects"]], ["tank"])
 
 
