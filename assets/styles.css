@@ -1516,104 +1516,6 @@ html[data-theme="light"] .card {
   color: var(--red);
 }
 
-.pool-capacity {
-  text-align: right;
-  flex: 0 0 auto;
-}
-
-.pool-capacity strong {
-  display: block;
-  font-family: var(--mono);
-  font-size: 25px;
-  font-weight: 600;
-  line-height: 1;
-  letter-spacing: -0.05em;
-  font-variant-numeric: tabular-nums;
-}
-
-.pool-capacity span {
-  display: block;
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 9px;
-}
-
-.capacity-track {
-  position: relative;
-  height: 9px;
-  margin: 17px 0 9px;
-  border-radius: 99px;
-  background:
-    repeating-linear-gradient(90deg, transparent 0, transparent calc(25% - 1px), rgba(255, 255, 255, 0.08) 25%, transparent calc(25% + 1px)),
-    var(--surface-3);
-  overflow: visible;
-}
-
-html[data-theme="light"] .capacity-track {
-  background:
-    repeating-linear-gradient(90deg, transparent 0, transparent calc(25% - 1px), rgba(16, 34, 54, 0.1) 25%, transparent calc(25% + 1px)),
-    var(--surface-3);
-}
-
-.capacity-fill {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, #2bcdb1 0%, var(--accent) 56%, #74e7d2 100%);
-  box-shadow: 0 0 16px rgba(69, 224, 192, 0.2);
-  transition: width 0.8s var(--ease), background 0.3s ease;
-}
-
-.capacity-fill.is-warning {
-  background: linear-gradient(90deg, #e8a93e, var(--amber));
-  box-shadow: 0 0 16px rgba(246, 186, 75, 0.2);
-}
-
-.capacity-fill.is-critical {
-  background: linear-gradient(90deg, #e75b65, var(--red));
-  box-shadow: 0 0 16px rgba(255, 111, 119, 0.2);
-}
-
-.capacity-marker {
-  position: absolute;
-  top: 50%;
-  width: 2px;
-  height: 18px;
-  border-radius: 99px;
-  background: var(--text);
-  opacity: 0.62;
-  transform: translate(-1px, -50%);
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.4);
-  transition: left 0.8s var(--ease);
-  pointer-events: none;
-}
-
-.capacity-legend {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px;
-  color: var(--muted);
-  font-size: 9.5px;
-}
-
-.capacity-legend > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.capacity-legend strong {
-  color: var(--text-soft);
-  font-family: var(--mono);
-  font-size: 9.5px;
-  font-weight: 550;
-}
-
-.capacity-total {
-  margin-left: auto;
-}
-
 .pool-meta {
   display: grid;
   grid-template-columns: 0.65fr 0.65fr 0.8fr 0.8fr 1.5fr;
@@ -3819,10 +3721,6 @@ html[data-theme="light"] .skeleton::after {
 
   .pool-name-row strong {
     font-size: 18px;
-  }
-
-  .pool-capacity strong {
-    font-size: 21px;
   }
 
   .arc-panel {

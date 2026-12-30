@@ -1086,11 +1086,6 @@
         badge.className = "health-badge";
         badge.textContent = "N/A";
       }
-      setText("poolCapacity", "—");
-      setWidth("poolBarUsed", 0);
-      setText("poolAlloc", "—");
-      setText("poolFree", "—");
-      setText("poolSize", "—");
       setText("poolFrag", "—");
       setText("poolDedup", "—");
       setText("poolReadBps", "—");
@@ -1108,20 +1103,6 @@
         badge.textContent = poolHealthLabel(pool.health);
         badge.title = "ZFS 状态：" + (pool.health || "UNKNOWN");
       }
-      const capacity = number(pool.capacity);
-      setText("poolCapacity", capacity === null ? "—" : formatPercent(capacity) + "%");
-      setWidth("poolBarUsed", capacity || 0);
-      const marker = $("#poolBarMarker");
-      if (marker) marker.style.left = clamp(capacity || 0, 0, 100).toFixed(1) + "%";
-      const fill = $("#poolBarUsed");
-      if (fill) {
-        fill.classList.remove("is-warning", "is-critical");
-        if ((capacity || 0) >= 95) fill.classList.add("is-critical");
-        else if ((capacity || 0) >= 85) fill.classList.add("is-warning");
-      }
-      setText("poolAlloc", formatBytes(pool.allocBytes));
-      setText("poolFree", formatBytes(pool.freeBytes));
-      setText("poolSize", formatBytes(pool.sizeBytes));
       setText("poolFrag", number(pool.fragmentation) === null ? "—" : formatPercent(pool.fragmentation, 0) + "%");
       setText("poolDedup", number(pool.dedupRatio) === null ? "—" : number(pool.dedupRatio).toFixed(2) + "x");
       setText("poolReadBps", formatRate(pool.readBps));
