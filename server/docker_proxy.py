@@ -23,7 +23,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "1.2.13"
+VERSION = "1.2.14"
 DOCKER_SOCKET = "/var/run/docker.sock"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_CLIENTS = 16

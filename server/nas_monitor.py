@@ -52,7 +52,7 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
-VERSION = "1.2.13"
+VERSION = "1.2.14"
 DEFAULT_INTERVAL = 5
 DEFAULT_SMART_INTERVAL = 30
 DEFAULT_STORAGE_INTERVAL = 30
