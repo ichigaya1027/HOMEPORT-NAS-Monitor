@@ -2203,6 +2203,21 @@ class FrontendLowRiskTests(unittest.TestCase):
         self.assertEqual(len(series["memory"]), 2)
 
 
+class MachineConfigDiskSummaryTests(unittest.TestCase):
+    def test_machine_config_shows_disk_count_and_models(self):
+        app = (ROOT / "assets/app.js").read_text(encoding="utf-8")
+        start = app.index("function renderConfig()")
+        end = app.index("function renderZfs()", start)
+        block = app[start:end]
+        self.assertIn('label: "硬盘"', block)
+        self.assertIn('icon: "drive"', block)
+        self.assertIn('disks.length + " 块硬盘"', block)
+        self.assertIn("diskModels.join", block)
+        self.assertIn('model.toLowerCase() !== "unknown"', block)
+        self.assertNotIn('label: "ZFS"', block)
+        self.assertNotIn('pools.length + " 个存储池', block)
+
+
 class SystemDiskFeatureTests(unittest.TestCase):
     @staticmethod
     def _snapshot(md_arrays):

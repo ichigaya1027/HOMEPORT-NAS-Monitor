@@ -980,7 +980,6 @@
     const memory = system.memory;
     const gpu = system.gpu;
     const network = system.network;
-    const pools = state.snapshot.storage.pools;
     const disks = state.snapshot.storage.disks;
 
     const rows = [];
@@ -1024,11 +1023,18 @@
       value: system.os || "Linux",
       sub: [system.kernel || null, system.arch || null].filter(Boolean).join(" · ") || "—"
     });
+    const diskModels = [];
+    disks.forEach(function (disk) {
+      const model = String(disk.model || "").trim();
+      if (model && model.toLowerCase() !== "unknown" && diskModels.indexOf(model) === -1) {
+        diskModels.push(model);
+      }
+    });
     rows.push({
-      label: "ZFS",
-      icon: "database",
-      value: system.zfsVersion || "ZFS",
-      sub: pools.length + " 个存储池 · " + disks.length + " 块硬盘"
+      label: "硬盘",
+      icon: "drive",
+      value: disks.length ? disks.length + " 块硬盘" : "未检测到硬盘",
+      sub: disks.length ? (diskModels.join(" · ") || "型号未知") : "—"
     });
     rows.push({
       label: "网络",
