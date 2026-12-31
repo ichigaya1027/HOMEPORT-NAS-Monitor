@@ -659,6 +659,78 @@ def build_storage_usage(
     system_keys = _system_identity_keys(
         mounts, topology, major_minor_index, identities=identities
     )
+    md_roles: dict[str, str] = {}
+    system_disk: dict = {"kind": "unknown", "name": None, "mdName": None, "diskName": None, "rootDevice": None, "chain": [], "root": None}
+    root_mount = next(
+        (
+            mount for mount in mounts
+            if mount.get("mountPoint") == "/" and mount.get("fsType") != "zfs"
+        ),
+        None,
+    )
+    if root_mount is not None:
+        root_device = _mount_device_name(root_mount, topology, major_minor_index)
+        root_devices = [root_device] if root_device else []
+        root_identity = filesystem_identity(root_mount, topology, major_minor_index)
+        root_fsid = str((root_identity[1] if root_identity else {}).get("fsid") or "")
+        if root_fsid:
+            for name in _fsid_device_names(topology, root_fsid):
+                if name not in root_devices:
+                    root_devices.append(name)
+        root_chain: list[str] = []
+        for root_name in root_devices:
+            for name in _dependency_chain(root_name, devices):
+                if name not in root_chain:
+                    root_chain.append(name)
+        root_md_names = [
+            name for name in root_chain
+            if (devices.get(name) or {}).get("kind") == "md"
+        ]
+        root_disk_names = [
+            name for name in root_chain
+            if (devices.get(name) or {}).get("kind") == "disk"
+        ]
+        system_md_name = root_md_names[0] if root_md_names else None
+        for name in root_md_names:
+            md_roles[name] = "system"
+        root_usage = None
+        try:
+            root_stat = statfs("/")
+        except OSError:
+            root_stat = None
+        if root_stat is not None:
+            block_size = int(getattr(root_stat, "f_frsize", None) or getattr(root_stat, "f_bsize", 0) or 0)
+            total_blocks = int(getattr(root_stat, "f_blocks", 0) or 0)
+            free_blocks = int(getattr(root_stat, "f_bfree", 0) or 0)
+            available_blocks = int(getattr(root_stat, "f_bavail", 0) or 0)
+            used = max(0, total_blocks - free_blocks) * block_size
+            available = available_blocks * block_size
+            total = used + available
+            if block_size > 0 and total > 0:
+                root_usage = {
+                    "mountPoint": "/",
+                    "fsType": root_mount.get("fsType"),
+                    "source": root_mount.get("source"),
+                    "totalBytes": total,
+                    "usedBytes": used,
+                    "availableBytes": available,
+                    "usedPercent": round(used / total * 100.0, 1),
+                }
+        if system_md_name:
+            kind, name = "md", system_md_name
+        elif len(root_disk_names) == 1:
+            kind, name = "disk", root_disk_names[0]
+        else:
+            kind, name = "unknown", None
+        system_disk = {
+            "kind": kind,
+            "name": name,
+            "mdName": system_md_name,
+            "diskName": root_disk_names[0] if len(root_disk_names) == 1 else None,
+            "rootDevice": root_device,
+            "chain": root_chain,
+            "root": root_usage,
+        }
 
     # ZFS datasets all share the pool capacity; count the pool only.
     zfs_mounts_by_pool: dict[str, list[dict]] = {}
@@ -750,6 +822,11 @@ def build_storage_usage(
             layers=["ZFS"],
         ))
         counted_zfs_pools.add(name)
+        for member in _zfs_pool_members(name, topology, zfs_members):
+            resolved = _resolve_member_device(member, topology, devices, major_minor_index)
+            for dependency in _dependency_chain(resolved, devices):
+                if (devices.get(dependency) or {}).get("kind") == "md" and dependency not in md_roles:
+                    md_roles[dependency] = "storage"
 
     known_pools = {str(pool.get("name")) for pool in (zfs_pools or []) if isinstance(pool, dict)}
     for pool_name, pool_mounts in zfs_mounts_by_pool.items():
@@ -820,6 +897,14 @@ def build_storage_usage(
             if identity_fsid:
                 system_devices.update(_fsid_device_names(topology, identity_fsid))
             continue
+        for name in chain:
+            if (devices.get(name) or {}).get("kind") == "md" and name not in md_roles:
+                md_roles[name] = "storage"
+        if identity_fsid:
+            for name in _fsid_device_names(topology, identity_fsid):
+                for dependency in _dependency_chain(name, devices):
+                    if (devices.get(dependency) or {}).get("kind") == "md" and dependency not in md_roles:
+                        md_roles[dependency] = "storage"
         groups.setdefault(key, []).append(mount)
 
     # Report each excluded system filesystem once with all of its mount points.
@@ -1063,6 +1148,8 @@ def build_storage_usage(
         "excluded": excluded,
         "duplicates": duplicates,
         "diagnostics": diagnostics,
+        "mdRoles": md_roles,
+        "systemDisk": system_disk,
     }
 
 

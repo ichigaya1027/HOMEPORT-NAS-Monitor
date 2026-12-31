@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import io
 import json
 import os
 import socket
@@ -1219,6 +1220,140 @@ class StorageScanTests(unittest.TestCase):
         self.assertEqual(result["totalBytes"], 900)
         self.assertEqual(result["objects"][0]["name"], "tank")
 
+    def test_system_disk_single_and_storage_md_role(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/vol1", "/dev/mapper/trim-0", "btrfs", "253:0"),
+        ]
+        devices = {
+            "dm-0": self._device("lvm", "253:0", slaves=["md0"]),
+            "md0": self._device("md", "9:0", slaves=["sda3"]),
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda3": self._device("part", "8:3", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(1000, 500, 450), "/vol1": self._stat(3000, 900)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["systemDisk"]["kind"], "disk")
+        self.assertEqual(result["systemDisk"]["name"], "sda")
+        self.assertEqual(result["systemDisk"]["rootDevice"], "sda2")
+        self.assertEqual(result["mdRoles"], {"md0": "storage"})
+        self.assertEqual(result["systemDisk"]["root"]["availableBytes"], 450)
+        self.assertEqual(result["systemDisk"]["root"]["totalBytes"], 950)
+
+    def test_system_md_role_and_independent_efi_partitions(self):
+        mounts = [
+            self._mount("/", "/dev/mapper/root", "ext4", "253:1"),
+            self._mount("/boot/efi", "/dev/sda1", "vfat", "8:1"),
+            self._mount("/mnt/data", "/dev/md1", "xfs", "9:1"),
+        ]
+        devices = {
+            "dm-1": self._device("lvm", "253:1", slaves=["md0"]),
+            "md0": self._device("md", "9:0", slaves=["sda2", "sdb2"]),
+            "md1": self._device("md", "9:1", slaves=["sdc1", "sdd1"]),
+            "sda1": self._device("part", "8:1", parent="sda"),
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sdb2": self._device("part", "8:18", parent="sdb"),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+            "sdd1": self._device("part", "8:49", parent="sdd"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(5000, 2000), "/mnt/data": self._stat(1000, 100)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["systemDisk"]["kind"], "md")
+        self.assertEqual(result["systemDisk"]["name"], "md0")
+        self.assertEqual(result["mdRoles"], {"md0": "system", "md1": "storage"})
+        self.assertEqual(result["objectCount"], 1)
+        self.assertEqual(result["objects"][0]["mountpoint"], "/mnt/data")
+
+    def test_zfs_pool_md_member_is_storage_role(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/mnt/tank", "tank", "zfs", "0:40"),
+        ]
+        devices = {
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+            "md1": self._device("md", "9:1", slaves=["sdc1", "sdd1"]),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+            "sdd1": self._device("part", "8:49", parent="sdd"),
+        }
+        pools = [{"name": "tank", "sizeBytes": 500, "allocBytes": 100, "freeBytes": 400, "health": "ONLINE"}]
+        result = self._scan(
+            mounts,
+            pools=pools,
+            zfs_usage={"tank": {"rootDataset": "tank", "usedBytes": 100, "availableBytes": 400}},
+            zfs_members={"tank": ["/dev/md1"]},
+            stats={"/": self._stat(1000, 500)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["mdRoles"].get("md1"), "storage")
+
+    def test_boot_md_is_not_marked_as_storage(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/boot", "/dev/md0", "ext4", "9:0"),
+        ]
+        devices = {
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+            "md0": self._device("md", "9:0", slaves=["sda3", "sdb3"]),
+            "sda3": self._device("part", "8:3", parent="sda"),
+            "sdb3": self._device("part", "8:19", parent="sdb"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(1000, 500), "/boot": self._stat(500, 100)},
+            topology=self._topology(devices),
+        )
+        self.assertEqual(result["systemDisk"]["kind"], "disk")
+        self.assertNotEqual(result["mdRoles"].get("md0"), "storage")
+
+    def test_btrfs_root_across_disks_is_not_mislabeled_single_disk(self):
+        mounts = [self._mount("/", "/dev/sdb1", "btrfs", "0:53")]
+        devices = {
+            "sdb1": self._device("part", "8:17", parent="sdb"),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+            "sdb": self._device("disk", "8:16"),
+            "sdc": self._device("disk", "8:32"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(1000, 500)},
+            topology=self._topology(devices, btrfs_fsid={"sdb1": "rootfs", "sdc1": "rootfs"}),
+        )
+        self.assertEqual(result["systemDisk"]["kind"], "unknown")
+        self.assertEqual(result["systemDisk"]["diskName"], None)
+
+    def test_btrfs_storage_fsid_marks_all_member_mds(self):
+        mounts = [
+            self._mount("/", "/dev/sda2", "ext4", "8:2"),
+            self._mount("/vol1", "/dev/md0", "btrfs", "9:0"),
+        ]
+        devices = {
+            "sda2": self._device("part", "8:2", parent="sda"),
+            "sda": self._device("disk", "8:0"),
+            "md0": self._device("md", "9:0", slaves=["sdb1"]),
+            "md1": self._device("md", "9:1", slaves=["sdc1"]),
+            "sdb1": self._device("part", "8:17", parent="sdb"),
+            "sdc1": self._device("part", "8:33", parent="sdc"),
+        }
+        result = self._scan(
+            mounts,
+            stats={"/": self._stat(1000, 500), "/vol1": self._stat(2000, 900)},
+            topology=self._topology(
+                devices,
+                btrfs_fsid={"md0": "data-fsid", "md1": "data-fsid"},
+            ),
+        )
+        self.assertEqual(result["mdRoles"].get("md0"), "storage")
+        self.assertEqual(result["mdRoles"].get("md1"), "storage")
+
 
 class ZfsDiscoveryTests(unittest.TestCase):
     def test_dataset_usage_without_pools_does_not_run_zfs(self):
@@ -1741,6 +1876,47 @@ class NotifierDecouplingTests(unittest.TestCase):
                 self.assertIn("thermal:cpu", notifier._state["alerts"])
                 self.assertIsNone(notifier._pending_alert)
 
+    def test_md_role_label_change_does_not_resend_existing_alert(self):
+        clock = [datetime(2026, 12, 30, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "notify-state.json"
+            state_path.write_text(json.dumps({
+                "alerts": {
+                    "storage:md:md0": {
+                        "key": "storage:md:md0",
+                        "severity": "warning",
+                        "title": "磁盘阵列 md0 降级",
+                        "detail": "RAID 状态 1/2，请检查 mdadm。",
+                        "source": "STORAGE",
+                        "since": clock[0] - 100,
+                        "baseTitle": "磁盘阵列 md0 降级",
+                        "unknown": False,
+                    },
+                },
+                "lastAlertSent": clock[0] - 60,
+                "lastDaily": "2026-12-30",
+            }), encoding="utf-8")
+            notifier = nas_monitor.Notifier(
+                self.URL,
+                state_path=state_path,
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            notifier._send_notification = lambda content: sent.append(content) or True
+            notifier._process(self._snapshot(True, [{
+                "severity": "warning",
+                "title": "系统盘 md0 降级",
+                "detail": "RAID 状态 1/2，请检查 mdadm。",
+                "source": "STORAGE",
+                "key": "storage:md:md0",
+            }]))
+        self.assertEqual(sent, [])
+        self.assertEqual(
+            notifier._state["alerts"]["storage:md:md0"]["title"],
+            "系统盘 md0 降级",
+        )
+
 
 class StandbyDiskCacheTests(unittest.TestCase):
     @staticmethod
@@ -2025,3 +2201,230 @@ class FrontendLowRiskTests(unittest.TestCase):
         self.assertEqual(series["arcMax"], [200])
         self.assertEqual(len(series["cpu"]), 2)
         self.assertEqual(len(series["memory"]), 2)
+
+
+class SystemDiskFeatureTests(unittest.TestCase):
+    @staticmethod
+    def _snapshot(md_arrays):
+        return {
+            "meta": {"smartReady": True, "freshness": fresh_meta()},
+            "storage": {"pools": [], "disks": [], "mdArrays": md_arrays},
+            "system": {},
+            "thermal": {},
+            "power": {},
+            "services": [],
+        }
+
+    def test_md_alert_titles_use_array_role(self):
+        arrays = [
+            {"name": "md0", "level": "raid1", "active": 1, "total": 2, "health": "DEGRADED", "role": "system"},
+            {"name": "md1", "level": "raid1", "active": 1, "total": 2, "health": "DEGRADED", "role": "storage"},
+            {"name": "md2", "level": "raid1", "active": 0, "total": 2, "health": "FAILED", "role": "unknown"},
+        ]
+        alerts = nas_monitor.derive_alerts(self._snapshot(arrays))
+        by_key = {item["key"]: item["title"] for item in alerts if item["key"].startswith("storage:md:")}
+        self.assertEqual(by_key["storage:md:md0"], "系统盘 md0 降级")
+        self.assertEqual(by_key["storage:md:md1"], "存储空间 md1 降级")
+        self.assertEqual(by_key["storage:md:md2"], "磁盘阵列 md2 故障")
+
+    def test_shrunken_system_md_alerts_without_redundancy(self):
+        array = {
+            "name": "md0", "level": "raid1", "active": 1, "total": 1,
+            "health": "ONLINE", "role": "system", "expectedMembers": 2,
+            "noRedundancy": True,
+        }
+        alerts = nas_monitor.derive_alerts(self._snapshot([array]))
+        match = [item for item in alerts if item.get("key") == "storage:md:md0"]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0]["severity"], "warning")
+        self.assertEqual(match[0]["title"], "系统盘 md0 无冗余")
+        self.assertIn("期望成员数 2", match[0]["detail"])
+
+    def test_expected_members_high_water_and_override(self):
+        expected = {}
+        roles = {"md0": "system"}
+        self.assertTrue(nas_monitor._update_md_expected(expected, [{"name": "md0", "total": 2}], roles))
+        self.assertEqual(expected, {"md0": 2})
+        self.assertFalse(nas_monitor._update_md_expected(expected, [{"name": "md0", "total": 1}], roles))
+        self.assertTrue(nas_monitor._update_md_expected(expected, [{"name": "md0", "total": 3}], roles))
+        self.assertEqual(expected, {"md0": 3})
+
+        unaccepted = nas_monitor._decorate_md_arrays(
+            [{"name": "md0", "total": 1, "active": 1, "health": "ONLINE"}],
+            roles, expected, {},
+        )[0]
+        self.assertTrue(unaccepted["noRedundancy"])
+        accepted = nas_monitor._decorate_md_arrays(
+            [{"name": "md0", "total": 1, "active": 1, "health": "ONLINE"}],
+            roles, expected, {"md0": 1},
+        )[0]
+        self.assertFalse(accepted["noRedundancy"])
+        self.assertEqual(accepted["expectedMembers"], 1)
+
+    def test_first_single_member_system_md_is_not_warned(self):
+        expected = {}
+        roles = {"md0": "system"}
+        self.assertTrue(nas_monitor._update_md_expected(expected, [{"name": "md0", "total": 1}], roles))
+        array = nas_monitor._decorate_md_arrays(
+            [{"name": "md0", "total": 1, "active": 1, "health": "ONLINE"}],
+            roles, expected, {},
+        )[0]
+        self.assertEqual(expected, {"md0": 1})
+        self.assertFalse(array["noRedundancy"])
+        storage = nas_monitor._decorate_md_arrays(
+            [{"name": "md0", "total": 1, "active": 1, "health": "ONLINE"}],
+            {"md0": "storage"}, {"md0": 2}, {},
+        )[0]
+        self.assertFalse(storage["noRedundancy"])
+
+    def test_recreated_md_with_same_name_uses_new_uuid_baseline(self):
+        expected = {}
+        roles = {"md0": "system"}
+        self.assertTrue(nas_monitor._update_md_expected(
+            expected,
+            [{"name": "md0", "uuid": "old-uuid", "total": 2}],
+            roles,
+        ))
+        self.assertEqual(expected, {"old-uuid": 2})
+        self.assertTrue(nas_monitor._update_md_expected(
+            expected,
+            [{"name": "md0", "uuid": "new-uuid", "total": 1}],
+            roles,
+        ))
+        self.assertEqual(expected, {"old-uuid": 2, "new-uuid": 1})
+        fresh = nas_monitor._decorate_md_arrays(
+            [{"name": "md0", "uuid": "new-uuid", "total": 1, "active": 1, "health": "ONLINE"}],
+            roles, expected, {},
+        )[0]
+        self.assertFalse(fresh["noRedundancy"])
+
+    def test_expected_member_environment_parsing(self):
+        self.assertEqual(
+            nas_monitor._parse_md_expected_env("md0=1, md127=2"),
+            {"md0": 1, "md127": 2},
+        )
+        self.assertEqual(nas_monitor._parse_md_expected_env(""), {})
+        self.assertEqual(nas_monitor._parse_md_expected_env("md0=0,bogus=2"), {})
+
+    def test_expected_member_state_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "md-expected.json"
+            self.assertTrue(nas_monitor._save_md_expected({"md0": 2}, path))
+            self.assertEqual(nas_monitor._load_md_expected(path), {"md0": 2})
+
+    def test_snapshot_decorates_system_md(self):
+        fast = {
+            "system": {"cpu": {}, "memory": {}},
+            "arc": {},
+            "storageUsage": {
+                "mdRoles": {"md0": "system"},
+                "systemDisk": {"kind": "md", "name": "md0", "root": {"availableBytes": 1, "totalBytes": 2}},
+            },
+        }
+        slow = {
+            "disks": [],
+            "completed": True,
+            "mdArrays": [{"name": "md0", "level": "raid1", "active": 1, "total": 1, "health": "ONLINE"}],
+        }
+        snapshot = nas_monitor.build_snapshot(
+            fast,
+            slow,
+            {"cpu": [], "memory": [], "arc": [], "arcSize": [], "arcMax": [], "rx": [], "tx": []},
+            1,
+            md_expected={"md0": 2},
+        )
+        array = snapshot["storage"]["mdArrays"][0]
+        self.assertEqual(array["role"], "system")
+        self.assertTrue(array["noRedundancy"])
+        self.assertEqual(snapshot["storage"]["systemDisk"]["name"], "md0")
+
+    def test_collector_persists_expected_members_and_detects_shrink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fast = {
+                "system": {"cpu": {}, "memory": {}},
+                "arc": {},
+                "storageUsage": {
+                    "mdRoles": {"md0": "system"},
+                    "systemDisk": {"kind": "md", "name": "md0", "root": {"availableBytes": 1, "totalBytes": 2}},
+                },
+            }
+            slow = {
+                "disks": [],
+                "completed": True,
+                "mdArrays": [{"name": "md0", "level": "raid1", "active": 2, "total": 2, "health": "ONLINE"}],
+            }
+            with mock.patch.dict(os.environ, {"HOMEPORT_STATE_DIR": directory, "NAS_MONITOR_MD_EXPECTED": ""}), \
+                    mock.patch.object(nas_monitor, "_resolve_wecom_webhook", return_value=""):
+                collector = nas_monitor.Collector()
+                collector._publish(fast, slow, 1)
+                self.assertEqual(
+                    nas_monitor._load_md_expected(Path(directory) / "md-expected.json"),
+                    {"md0": 2},
+                )
+                slow["mdArrays"] = [
+                    {"name": "md0", "level": "raid1", "active": 1, "total": 1, "health": "ONLINE"}
+                ]
+                collector._publish(fast, slow, 1)
+                with collector._lock:
+                    snapshot = collector._snapshot
+                self.assertTrue(snapshot["storage"]["mdArrays"][0]["noRedundancy"])
+
+    def test_md_list_marks_system_array_and_single_disk(self):
+        arrays = [
+            {"name": "md0", "level": "raid1", "active": 2, "total": 2, "health": "ONLINE"},
+            {"name": "md1", "level": "raid1", "active": 1, "total": 1, "health": "ONLINE"},
+        ]
+        usage = {
+            "systemDisk": {
+                "kind": "md", "name": "md0",
+                "root": {"source": "/dev/md0p2", "availableBytes": 1, "totalBytes": 2},
+            },
+            "mdRoles": {"md0": "system", "md1": "storage"},
+        }
+        text = nas_monitor.format_md_list(arrays, usage)
+        self.assertIn("系统盘：md0", text)
+        self.assertIn("* md0  RAID1  2/2  正常  系统盘", text)
+        self.assertIn("  md1  RAID1  1/1  正常  存储空间", text)
+
+        single = nas_monitor.format_md_list(
+            [{"name": "md0", "level": "raid1", "active": 1, "total": 1, "health": "ONLINE"}],
+            {
+                "systemDisk": {
+                    "kind": "disk", "name": "sda",
+                    "root": {"source": "/dev/sda2", "availableBytes": 1, "totalBytes": 2},
+                },
+                "mdRoles": {"md0": "storage"},
+            },
+        )
+        self.assertIn("系统盘：sda（单盘；/ 位于 /dev/sda2）", single)
+        self.assertNotIn("* md0", single)
+
+    def test_md_list_cli_dispatches_without_starting_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(sys, "argv", ["nas_monitor.py", "--md-list"]), \
+                    mock.patch.object(nas_monitor, "collect_mdraid", return_value=[{"name": "md0", "level": "raid1", "active": 1, "total": 1, "health": "ONLINE"}]), \
+                    mock.patch.object(storage_scan, "scan_local_storage", return_value={"mdRoles": {}, "systemDisk": {"kind": "unknown"}}), \
+                    mock.patch.object(sys, "stdout", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as raised:
+                    nas_monitor.main()
+        self.assertEqual(raised.exception.code, 0)
+
+    def test_install_script_has_explicit_md_accept_flags(self):
+        install = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("--accept-md-shrink", install)
+        self.assertIn("--forget-md-shrink", install)
+        self.assertIn("40-md-expected.conf", install)
+        self.assertIn("NAS_MONITOR_MD_EXPECTED", install)
+
+    def test_frontend_shows_system_disk_surface(self):
+        index = (ROOT / "index.html").read_text(encoding="utf-8")
+        self.assertIn("<span>系统盘</span>", index)
+        app = (ROOT / "assets/app.js").read_text(encoding="utf-8")
+        start = app.index("function renderMd()")
+        end = app.index("function renderDocker()", start)
+        block = app[start:end]
+        self.assertIn("systemDisk", block)
+        self.assertIn("剩余 ", block)
+        self.assertIn("单盘", block)
+        self.assertIn("无冗余", block)
+        self.assertNotIn("wearPercent", block)

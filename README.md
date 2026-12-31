@@ -59,7 +59,7 @@
 
 > 硬盘温度仍保留在下方“硬盘健康”详情和温度告警中；温度卡片不再重复显示“硬盘最高”。
 | 供电与功耗 | 主板 +3.3V / +5V / +12V / Vcore，CPU 封装 RAPL 功耗，GPU 功耗与占用 |
-| 磁盘阵列 | mdadm RAID 健康、成员数、重建进度、SSD 寿命消耗 |
+| 系统盘 | 以根文件系统依赖链识别系统盘：单盘显示物理盘，系统 md 显示阵列、成员数、重建进度；仅显示类型与健康，右侧显示根文件系统剩余 / 总量；系统 md 缩容后无冗余会告警 |
 | 网络与服务 | 25G 链路速率、光模块温度 / TX / RX 光功率、接口 / IP、SMB / NFS / Plex / Tailscale 状态 |
 | Docker | 容器名称与运行状态（只读列表，不显示日志，也不提供操作） |
 | 机器配置 | CPU、NVIDIA / AMD / Intel 显卡、内存、主板、Debian、内核、ZFS、网卡 |
@@ -141,9 +141,11 @@ sensors | grep -i -A2 'jc42\|dimm'
 - 检测不到 AMD / NVIDIA / Intel 显卡时，机器配置和实时功耗中的显卡项目直接隐藏，不显示空占位
 - Aspeed BMC 显卡及其 hwmon 传感器不属于支持范围，会被直接跳过（不当作显卡，也不显示其温度）
 
-### 磁盘阵列
+### 系统盘
 
-读取 `/proc/mdstat` 和 `/sys/block/md*/md`，监控 mdadm RAID 健康、`2/2` 成员数、重建进度，并从成员硬盘的 SMART 中汇总 SSD 寿命消耗。降级或故障会进入顶部告警。
+以承载 `/` 的文件系统挂载链为入口，沿 md / LVM 依赖追溯系统盘。单盘时显示物理盘，系统盘为 md RAID 时显示阵列、成员数、重建进度，行内只显示类型与健康；右侧显示根文件系统的剩余 / 总量（总量按存储空间同一口径，为已用 + 可用）。没有 md 时仍显示单盘，UEFI 下各盘独立的 EFI 分区不会影响系统盘判断。
+
+系统盘 md 会记录历史最高成员数。若从多成员缩容到较低但 ONLINE 的成员数，会显示并告警“无冗余”；首次建立就是单成员的阵列按正常处理。降级、故障和无冗余进入顶部告警，告警按用途标注“系统盘 / 存储空间 / 磁盘阵列”。如已确认接受缩容，可执行 `sudo ./install.sh --accept-md-shrink md0`；恢复自动检查用 `sudo ./install.sh --forget-md-shrink md0`。接受是持久配置：阵列恢复冗余后不会自动解除，需要执行 `--forget-md-shrink` 才会重新触发后续缩容告警。
 
 ### 25G 网卡与光模块
 
@@ -390,6 +392,7 @@ sudo python3 server/nas_monitor.py \
 | `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
 | `--allowed-hosts` | 空（不校验） | 逗号分隔的 Host 头白名单；非白名单请求返回 403，也可用 `NAS_MONITOR_ALLOWED_HOSTS` |
 | `--test-notify` | `—` | 发送一条企微测试消息后退出（读取环境变量或 `/etc/nas-monitor/wecom-webhook`） |
+| `--md-list` | `—` | 列出全部 md 阵列并标明系统盘 / 存储空间 / 无法判断后退出，不启动 Web 服务 |
 
 自定义服务列表（`名称:unit` 或 `名称=unit`，逗号分隔）：
 
@@ -455,7 +458,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`（SATA / NVMe，异常时回退 `-d sat`） |
 | 网络 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
-| 磁盘阵列 | `/proc/mdstat`、`/sys/block/md*/md` |
+| 系统盘 / md 阵列 | `/proc/mdstat`、`/sys/block/md*/md`、`/proc/self/mountinfo`、`/sys/class/block`（系统盘依赖链） |
 | 光模块 | `ethtool -m <iface>`，链路速率来自 sysfs |
 | 服务 | `systemctl show` |
 | Docker | `homeport-docker-proxy` 的只读容器列表接口 |

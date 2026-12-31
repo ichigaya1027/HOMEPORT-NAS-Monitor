@@ -1657,31 +1657,59 @@
   }
 
   function renderMd() {
+    const systemDisk = state.snapshot.storage.systemDisk || {};
     const arrays = Array.isArray(state.snapshot.storage.mdArrays) ? state.snapshot.storage.mdArrays : [];
     const section = $("#mdSection");
     if (!section) return;
-    section.hidden = !arrays.length;
-    if (!arrays.length) return;
-    setText("mdMeta", arrays.length + " 组");
+    section.hidden = false;
+    const root = systemDisk.root || {};
+    const rootAvailable = number(root.availableBytes);
+    const rootTotal = number(root.totalBytes);
+    setText("mdMeta", rootAvailable !== null && rootTotal !== null
+      ? "剩余 " + formatBytes(rootAvailable) + " / 总量 " + formatBytes(rootTotal)
+      : "—");
     const list = $("#mdList");
     if (!list) return;
-    list.innerHTML = arrays.map(function (array) {
+    if (!systemDisk.kind || systemDisk.kind === "unknown") {
+      list.innerHTML = '<p class="disk-unavailable">' + (state.snapshot.storage.usageStatus && state.snapshot.storage.usageStatus.status === "warming"
+        ? "正在识别系统盘…"
+        : "无法识别系统盘。") + "</p>";
+      return;
+    }
+    if (systemDisk.kind === "md") {
+      const name = String(systemDisk.name || "");
+      const array = arrays.find(function (item) { return item.name === name; });
+      if (!array) {
+        list.innerHTML = '<div class="md-row"><span class="md-name">' + escapeHtml(name || "md") + '</span><span class="md-detail">系统盘阵列</span><span class="md-pill is-unknown">未知</span></div>';
+        return;
+      }
       const health = String(array.health || "").toUpperCase();
-      const cls = health === "ONLINE" ? "is-good" : health === "DEGRADED" ? "is-warning" : "is-critical";
-      const label = health === "ONLINE" ? "正常" : health === "DEGRADED" ? "降级" : "故障";
+      let cls = "is-unknown";
+      let label = "未知";
+      if (health === "FAILED") {
+        cls = "is-critical";
+        label = "故障";
+      } else if (health === "DEGRADED") {
+        cls = "is-warning";
+        label = "降级";
+      } else if (array.noRedundancy) {
+        cls = "is-warning";
+        label = "无冗余";
+      } else if (health === "ONLINE") {
+        cls = "is-good";
+        label = "正常";
+      }
       const level = String(array.level || "").toUpperCase();
       const detail = level + " · " + (array.active === null || array.active === undefined ? "?" : array.active) + "/" + (array.total === null || array.total === undefined ? "?" : array.total);
-      const members = Array.isArray(array.members) ? array.members : [];
-      let wear = null;
-      state.snapshot.storage.disks.forEach(function (disk) {
-        if (members.indexOf(disk.id) >= 0 && number(disk.wearPercent) !== null) {
-          wear = wear === null ? number(disk.wearPercent) : Math.max(wear, number(disk.wearPercent));
-        }
-      });
       const sync = number(array.syncProgress);
-      const suffix = sync !== null && sync < 100 ? " · 重建 " + sync.toFixed(0) + "%" : wear !== null ? " · SSD 寿命已用 " + wear.toFixed(0) + "%" : "";
-      return '<div class="md-row"><span class="md-name">' + escapeHtml(array.name || "md") + '</span><span class="md-detail">' + escapeHtml(detail + suffix) + '</span><span class="md-pill ' + cls + '">' + label + "</span></div>";
-    }).join("");
+      const suffix = sync !== null && sync < 100 ? " · 重建 " + sync.toFixed(0) + "%" : "";
+      list.innerHTML = '<div class="md-row"><span class="md-name">' + escapeHtml(array.name || "md") + '</span><span class="md-detail">' + escapeHtml(detail + suffix) + '</span><span class="md-pill ' + cls + '">' + label + "</span></div>";
+      return;
+    }
+    const disks = Array.isArray(state.snapshot.storage.disks) ? state.snapshot.storage.disks : [];
+    const disk = disks.find(function (item) { return item.id === systemDisk.name; });
+    const diskHealth = (disk && DISK_HEALTH[disk.health]) || { label: "未知", cls: "is-unknown" };
+    list.innerHTML = '<div class="md-row"><span class="md-name">' + escapeHtml(systemDisk.name || "—") + '</span><span class="md-detail">单盘</span><span class="md-pill ' + diskHealth.cls + '">' + diskHealth.label + "</span></div>";
   }
 
   function renderDocker() {

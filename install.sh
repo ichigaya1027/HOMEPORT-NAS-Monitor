@@ -25,6 +25,37 @@ die() {
   exit 1
 }
 
+ACCEPT_MD_SHRINK=""
+FORGET_MD_SHRINK=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --accept-md-shrink)
+      [[ $# -ge 2 ]] || die "--accept-md-shrink 需要指定 md 阵列名"
+      [[ -z "${ACCEPT_MD_SHRINK}" ]] || die "--accept-md-shrink 只能指定一个 md 阵列"
+      ACCEPT_MD_SHRINK="$2"
+      shift 2
+      ;;
+    --forget-md-shrink)
+      [[ $# -ge 2 ]] || die "--forget-md-shrink 需要指定 md 阵列名"
+      [[ -z "${FORGET_MD_SHRINK}" ]] || die "--forget-md-shrink 只能指定一个 md 阵列"
+      FORGET_MD_SHRINK="$2"
+      shift 2
+      ;;
+    *)
+      die "未知参数：$1"
+      ;;
+  esac
+done
+if [[ -n "${ACCEPT_MD_SHRINK}" && -n "${FORGET_MD_SHRINK}" ]]; then
+  die "--accept-md-shrink 与 --forget-md-shrink 不能同时使用"
+fi
+if [[ -n "${ACCEPT_MD_SHRINK}" && ! "${ACCEPT_MD_SHRINK}" =~ ^md[0-9]+$ ]]; then
+  die "md 阵列名不合法：${ACCEPT_MD_SHRINK}"
+fi
+if [[ -n "${FORGET_MD_SHRINK}" && ! "${FORGET_MD_SHRINK}" =~ ^md[0-9]+$ ]]; then
+  die "md 阵列名不合法：${FORGET_MD_SHRINK}"
+fi
+
 # 只接受由本脚本创建（GECOS 含 HOMEPORT）的既有系统账户；
 # 拒绝 root、普通用户和已有系统服务账户，避免 usermod/passwd -l 锁死别人。
 validate_account() {
@@ -342,6 +373,54 @@ else
   echo "==> 默认不授予 CAP_SYS_ADMIN（无 NVMe SMART）"
   rm -f "${NVME_DROPIN}"
   rmdir "${NVME_DROPIN_DIR}" 2>/dev/null || true
+fi
+
+MD_EXPECTED_DROPIN="${NVME_DROPIN_DIR}/40-md-expected.conf"
+if [[ -n "${ACCEPT_MD_SHRINK}" ]]; then
+  if ! md_expected="$(PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 - "${TARGET_DIR}" "${ACCEPT_MD_SHRINK}" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+name = sys.argv[2]
+sys.path.insert(0, str(root / "server"))
+
+import nas_monitor
+import storage_scan
+
+arrays = nas_monitor.collect_mdraid()
+array = next((item for item in arrays if item.get("name") == name), None)
+if array is None:
+    raise SystemExit("md 阵列不存在")
+role = (storage_scan.scan_local_storage().get("mdRoles") or {}).get(name)
+if role != "system":
+    raise SystemExit("不是系统盘阵列")
+total = nas_monitor.as_int(array.get("total"))
+active = nas_monitor.as_int(array.get("active"))
+health = str(array.get("health") or "").upper()
+if health != "ONLINE" or total is None or total <= 0 or active is None or active != total:
+    raise SystemExit("阵列当前未完全在线，不能接受缩容")
+print(total)
+PY
+)"; then
+    die "无法接受 ${ACCEPT_MD_SHRINK} 的缩容：请确认它是当前系统盘 md 阵列且完全在线"
+  fi
+  install -d "${NVME_DROPIN_DIR}"
+  cat > "${MD_EXPECTED_DROPIN}" <<DROPIN
+[Service]
+Environment="NAS_MONITOR_MD_EXPECTED=${ACCEPT_MD_SHRINK}=${md_expected}"
+DROPIN
+  chmod 644 "${MD_EXPECTED_DROPIN}"
+  echo "==> 已接受系统盘阵列 ${ACCEPT_MD_SHRINK} 以 ${md_expected} 个成员运行"
+elif [[ -n "${FORGET_MD_SHRINK}" ]]; then
+  if [[ -f "${MD_EXPECTED_DROPIN}" ]]; then
+    current_md="$(sed -n 's/.*NAS_MONITOR_MD_EXPECTED=\(md[0-9]*\)=.*/\1/p' "${MD_EXPECTED_DROPIN}" | head -n 1)"
+    [[ "${current_md}" == "${FORGET_MD_SHRINK}" ]] || die "${MD_EXPECTED_DROPIN} 中不是 ${FORGET_MD_SHRINK} 的缩容接受配置"
+    rm -f "${MD_EXPECTED_DROPIN}"
+    echo "==> 已取消 ${FORGET_MD_SHRINK} 的缩容接受，恢复自动冗余检查"
+  else
+    echo "==> 未发现缩容接受配置，跳过"
+  fi
 fi
 systemctl daemon-reload
 

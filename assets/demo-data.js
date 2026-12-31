@@ -248,7 +248,7 @@
     {
       id: "nvme1n1", model: "Samsung SSD 980 PRO 1TB", serial: "S5G0NL0T654321",
       firmware: "5B2QGXA7", type: "NVMe", size: 1 * TiB, temp: 44, hours: 11200,
-      role: "boot-pool · 系统盘", pool: "boot-pool", health: "PASSED", smartPassed: true,
+      role: "系统盘", pool: "—", health: "PASSED", smartPassed: true,
       errorCount: 0, interface: "PCIe 4.0 x4",
       sparePercent: 100, spareThresholdPercent: 10, wearPercent: 5, criticalWarning: 0,
       history: [
@@ -384,6 +384,24 @@
     const poolAlloc = 48.9 * TiB;
     const poolFree = poolSize - poolAlloc;
     const poolCapacity = poolAlloc / poolSize * 100;
+    const demoMdRoles = { md0: "storage" };
+    const demoSystemDisk = {
+      kind: "disk",
+      name: "nvme1n1",
+      mdName: null,
+      diskName: "nvme1n1",
+      rootDevice: "nvme1n1p2",
+      chain: ["nvme1n1p2", "nvme1n1"],
+      root: {
+        mountPoint: "/",
+        fsType: "ext4",
+        source: "/dev/nvme1n1p2",
+        totalBytes: 64 * GiB,
+        usedBytes: 24 * GiB,
+        availableBytes: 40 * GiB,
+        usedPercent: 37.5
+      }
+    };
 
     const perCore = [];
     for (let i = 0; i < 32; i += 1) {
@@ -544,7 +562,9 @@
           ],
           excluded: [],
           duplicates: [],
-          diagnostics: []
+          diagnostics: [],
+          mdRoles: demoMdRoles,
+          systemDisk: demoSystemDisk
         },
         arc: {
           hitRate: state.arc,
@@ -579,9 +599,15 @@
             health: "ONLINE",
             syncProgress: null,
             syncAction: "idle",
-            members: ["sdg", "sdh"]
+            members: ["sdg", "sdh"],
+            role: "storage",
+            expectedMembers: 2,
+            noRedundancy: false,
+            shrinkAccepted: false
           }
         ],
+        mdRoles: demoMdRoles,
+        systemDisk: demoSystemDisk,
         docker: {
           available: true,
           error: null,

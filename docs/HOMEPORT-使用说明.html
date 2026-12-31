@@ -360,7 +360,7 @@ body {
 <li>CPU RAPL 封装功耗、GPU 功耗与占用、NVIDIA 编解码占用</li>
 <li>ZFS 池健康、容量、Scrub、数据集、ARC 命中率与占用趋势</li>
 <li>每块硬盘的 SMART 关键属性、温度、通电时间、备用空间、历史记录</li>
-<li>mdadm RAID 健康、成员数、重建进度、SSD 寿命</li>
+<li>系统盘：单盘 / 系统 md 阵列类型与健康、根文件系统剩余 / 总量</li>
 <li>25G 链路速率、光模块温度、TX/RX 光功率</li>
 <li>Docker 容器列表与运行状态</li>
 <li>网络吞吐、服务状态、UPS、运行时间、机器配置</li>
@@ -426,8 +426,12 @@ body {
 <td>每块盘的 SMART 状态；点击展开关键属性、历史记录</td>
 </tr>
 <tr>
+<td>系统盘</td>
+<td>以 <code>/</code> 依赖链识别单盘或系统 md 阵列；仅显示类型与健康，右侧显示根文件系统剩余 / 总量</td>
+</tr>
+<tr>
 <td>网络与服务</td>
-<td>速率、光模块、mdadm、系统服务、Docker 容器</td>
+<td>速率、光模块、系统服务、Docker 容器</td>
 </tr>
 </tbody>
 </table>
@@ -503,8 +507,8 @@ body {
 <td><code>smartctl -a -j</code>，自动尝试 <code>-d sat</code> 等透传类型</td>
 </tr>
 <tr>
-<td>mdadm</td>
-<td><code>/proc/mdstat</code>、<code>/sys/block/md*/md</code></td>
+<td>系统盘 / md 阵列</td>
+<td><code>/proc/mdstat</code>、<code>/sys/block/md*/md</code>、<code>/proc/self/mountinfo</code>、<code>/sys/class/block</code>（沿根文件系统依赖链识别系统盘）</td>
 </tr>
 <tr>
 <td>网络吞吐 / 链路</td>
@@ -631,7 +635,7 @@ body {
 <li>内存占用：90% 警告，95% 严重</li>
 <li>ZFS 容量：85% 警告，95% 严重</li>
 <li>ZFS 池：非 ONLINE 告警；Scrub 有错误告警</li>
-<li>mdadm：DEGRADED 警告，FAILED 严重</li>
+<li>系统盘 md：DEGRADED 警告，FAILED 严重；历史期望成员数被缩容时提示“无冗余”</li>
 <li>UPS：切换电池供电时警告</li>
 </ul>
 <hr />
@@ -698,6 +702,7 @@ cd nas-monitor
 <li>默认不授予 <code>CAP_SYS_ADMIN</code>、不开放 <code>/dev/mem</code>、磁盘设备只给读权限</li>
 <li>设置 <code>INSTALL_DOCKER_PROXY=0</code> 可完全跳过 Docker 代理</li>
 <li>有 NVMe 且需要 NVMe SMART 时，使用 <code>INSTALL_NVME_SMART=1</code> 生成能力 drop-in</li>
+<li>系统盘 md 缩容后如确认接受，可重新运行 <code>install.sh --accept-md-shrink md0</code> 写入期望成员数；<code>--forget-md-shrink md0</code> 恢复自动检查</li>
 <li>校验 <code>NAS_MONITOR_DIR</code>：拒绝相对路径、<code>..</code>、<code>&amp;</code>、<code>|</code>、<code>%</code>、反斜杠、空白和源码目录内部的路径，并用 <code>realpath -m</code> 规范化</li>
 <li>部署后显式检查 Docker socket ACL；未生效会打印警告，不再静默继续</li>
 </ul>
@@ -721,6 +726,7 @@ curl --noproxy "*" -s http://127.0.0.1:8090/api/health
 sudo ./install.sh
 </code></pre>
 <p>不要只覆盖文件：v1.2.12 的 systemd 并发/文件句柄限制、账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 <code>homeport-docker</code> 账户并替换旧的 root Docker 代理单元。</p>
+<p>系统盘 md 从多成员缩容后如需明确接受当前成员数，使用 <code>sudo ./install.sh --accept-md-shrink md0</code>；之后恢复自动冗余检查用 <code>sudo ./install.sh --forget-md-shrink md0</code>。接受参数只接受当前系统盘 md 且要求阵列完全在线。</p>
 <hr />
 <h1 id="7">7. 账户与权限</h1>
 <h2 id="71">7.1 专用账户</h2>
@@ -869,6 +875,7 @@ IPMI 管理口 ── 独立管理 VLAN
 journalctl -u nas-monitor -f
 systemctl restart nas-monitor
 curl -s http://127.0.0.1:8090/api/status | python3 -m json.tool | head
+sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --md-list
 systemctl status homeport-docker-acl --no-pager
 systemctl status homeport-docker-proxy --no-pager
 getfacl -p /run/docker.sock
@@ -924,6 +931,11 @@ getfacl -p /run/docker.sock
 <td><code>--allowed-hosts</code></td>
 <td>空（不校验）</td>
 <td>逗号分隔的 Host 头白名单；非白名单请求返回 403，也可用 <code>NAS_MONITOR_ALLOWED_HOSTS</code></td>
+</tr>
+<tr>
+<td><code>--md-list</code></td>
+<td>—</td>
+<td>列出全部 md 阵列并标明系统盘 / 存储空间 / 无法判断后退出</td>
 </tr>
 </tbody>
 </table>

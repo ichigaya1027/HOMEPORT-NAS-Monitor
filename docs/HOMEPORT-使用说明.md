@@ -35,7 +35,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 - CPU RAPL 封装功耗、GPU 功耗与占用、NVIDIA 编解码占用
 - ZFS 池健康、容量、Scrub、数据集、ARC 命中率与占用趋势
 - 每块硬盘的 SMART 关键属性、温度、通电时间、备用空间、历史记录
-- mdadm RAID 健康、成员数、重建进度、SSD 寿命
+- 系统盘：单盘 / 系统 md 阵列类型与健康、根文件系统剩余 / 总量
 - 25G 链路速率、光模块温度、TX/RX 光功率
 - Docker 容器列表与运行状态
 - 网络吞吐、服务状态、UPS、运行时间、机器配置
@@ -75,7 +75,8 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 
 > 硬盘温度仍保留在“硬盘健康”详情和温度告警中；温度与散热卡片不再重复显示“硬盘最高”。
 | 硬盘健康 | 每块盘的 SMART 状态；点击展开关键属性、历史记录 |
-| 网络与服务 | 速率、光模块、mdadm、系统服务、Docker 容器 |
+| 系统盘 | 以 `/` 依赖链识别单盘或系统 md 阵列；仅显示类型与健康，右侧显示根文件系统剩余 / 总量 |
+| 网络与服务 | 速率、光模块、系统服务、Docker 容器 |
 
 ---
 
@@ -98,7 +99,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`；每 30 秒在独立可终止子进程中扫描（`statvfs()` 阻塞不会拖住 5 秒快采链路），ZFS 命令结果复用后台采集缓存；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计；总量为 `used + available`，不含文件系统保留空间；ZFS 无根数据集容量时不回退到 zpool 物理容量，扫描状态见 `storage.usageStatus` |
 | 硬盘列表 | `lsblk -J -b` |
 | SMART | `smartctl -a -j`，自动尝试 `-d sat` 等透传类型 |
-| mdadm | `/proc/mdstat`、`/sys/block/md*/md` |
+| 系统盘 / md 阵列 | `/proc/mdstat`、`/sys/block/md*/md`、`/proc/self/mountinfo`、`/sys/class/block`（沿根文件系统依赖链识别系统盘） |
 | 网络吞吐 / 链路 | `/proc/net/route`、`/sys/class/net`、`ip -j addr` |
 | 光模块 | `ethtool -m <iface>` |
 | 服务 | `systemctl show` |
@@ -159,7 +160,7 @@ SMART 编号以两位十六进制显示，例如 `05`、`0E`、`B8`、`C5`、`C7
 - 内存占用：90% 警告，95% 严重
 - ZFS 容量：85% 警告，95% 严重
 - ZFS 池：非 ONLINE 告警；Scrub 有错误告警
-- mdadm：DEGRADED 警告，FAILED 严重
+- 系统盘 md：DEGRADED 警告，FAILED 严重；历史期望成员数被缩容时提示“无冗余”
 - UPS：切换电池供电时警告
 
 ---
@@ -246,6 +247,7 @@ cd nas-monitor
 - 设置 `INSTALL_DOCKER_PROXY=0` 可完全跳过 Docker 代理
 - 有 NVMe 且需要 NVMe SMART 时，使用 `INSTALL_NVME_SMART=1` 生成能力 drop-in
 - 可选配置企业微信机器人 Webhook：首次安装时交互输入，或通过 `NAS_MONITOR_WECOM_WEBHOOK_FILE` 提供地址文件
+- 系统盘 md 缩容后如确认接受，可重新运行 `install.sh --accept-md-shrink md0` 写入期望成员数；`--forget-md-shrink md0` 恢复自动检查
 - 校验 `NAS_MONITOR_DIR`：拒绝相对路径、`..`、`&`、`|`、`%`、反斜杠、空白和源码目录内部的路径，并用 `realpath -m` 规范化
 - 部署后显式检查 Docker socket ACL；未生效会打印警告，不再静默继续
 
@@ -281,6 +283,8 @@ sudo ./install.sh
 ```
 
 不要只覆盖文件：v1.2.12 的 systemd 并发/文件句柄限制、账户、ACL 服务、能力集和设备组白名单需要同步更新。升级会自动创建 `homeport-docker` 账户并替换旧的 root Docker 代理单元。
+
+系统盘 md 从多成员缩容后如需明确接受当前成员数，使用 `sudo ./install.sh --accept-md-shrink md0`；之后恢复自动冗余检查用 `sudo ./install.sh --forget-md-shrink md0`。接受参数只接受当前系统盘 md 且要求阵列完全在线。
 
 ---
 
@@ -427,6 +431,7 @@ systemctl status nas-monitor --no-pager
 journalctl -u nas-monitor -f
 systemctl restart nas-monitor
 curl -s http://127.0.0.1:8090/api/status | python3 -m json.tool | head
+sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --md-list
 systemctl status homeport-docker-acl --no-pager
 systemctl status homeport-docker-proxy --no-pager
 getfacl -p /run/docker.sock
@@ -452,6 +457,7 @@ sudo python3 server/nas_monitor.py \
 | `--storage-interval` | `30` | 通用存储空间扫描刷新秒数（独立子进程，不与快采链路耦合） |
 | `--max-clients` | `32` | 最大并发 HTTP 连接数，超限返回 503 |
 | `--allowed-hosts` | 空（不校验） | 逗号分隔的 Host 头白名单；非白名单请求返回 403，也可用 `NAS_MONITOR_ALLOWED_HOSTS` |
+| `--md-list` | `—` | 列出全部 md 阵列并标明系统盘 / 存储空间 / 无法判断后退出 |
 
 ## 9.3 企业微信机器人推送
 

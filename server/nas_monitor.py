@@ -2143,8 +2143,10 @@ def collect_mdraid() -> list[dict]:
         else:
             health = "ONLINE"
         sync_action = read_text(Path("/sys/block") / name / "md" / "sync_action")
+        md_uuid = read_text(Path("/sys/block") / name / "md" / "uuid")
         arrays.append({
             "name": name,
+            "uuid": md_uuid or None,
             "level": level,
             "state": state_text,
             "total": total,
@@ -2571,14 +2573,26 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             })
 
     for array in storage.get("mdArrays", []):
+        name = str(array.get("name"))
+        role = str(array.get("role") or "unknown")
+        role_prefix = {"system": "系统盘", "storage": "存储空间"}.get(role, "磁盘阵列")
         health = str(array.get("health") or "").upper()
         if health and health != "ONLINE":
             alerts.append({
                 "severity": "critical" if health == "FAILED" else "warning",
-                "title": "磁盘阵列 " + str(array.get("name")) + " " + ("故障" if health == "FAILED" else "降级"),
+                "title": role_prefix + " " + name + " " + ("故障" if health == "FAILED" else "降级"),
                 "detail": "RAID 状态 " + str(array.get("active")) + "/" + str(array.get("total")) + "，请检查 mdadm。",
                 "source": "STORAGE",
-                "key": "storage:md:" + str(array.get("name")),
+                "key": "storage:md:" + name,
+            })
+        elif array.get("noRedundancy"):
+            expected = array.get("expectedMembers")
+            alerts.append({
+                "severity": "warning",
+                "title": role_prefix + " " + name + " 无冗余",
+                "detail": "RAID 状态 " + str(array.get("active")) + "/" + str(array.get("total")) + "，低于期望成员数 " + str(expected) + "；请恢复冗余或确认接受缩容。",
+                "source": "STORAGE",
+                "key": "storage:md:" + name,
             })
 
     for sensor in snapshot.get("thermal", {}).get("sensors", []):
@@ -2655,6 +2669,16 @@ def _notifiable_alerts(snapshot: dict) -> dict[str, dict]:
 def _is_slow_alert_key(key: str) -> bool:
     """Slow-channel alerts must not be judged before SMART/ZFS are ready."""
     return str(key or "").startswith(SLOW_ALERT_PREFIXES)
+
+
+def _alert_signature_title(key: str, item: dict) -> str:
+    """Ignore role label changes when deciding if an md alert content changed."""
+    title = str(item.get("title") or "")
+    if str(key or "").startswith("storage:md:"):
+        for prefix in ("系统盘 ", "存储空间 ", "磁盘阵列 "):
+            if title.startswith(prefix):
+                return title[len(prefix):]
+    return title
 
 
 def _recovery_confirmed(key: str, snapshot: dict) -> bool:
@@ -3016,10 +3040,155 @@ def _format_daily_status(snapshot: dict, timestamp: float, active_alerts: dict |
     return "\n".join(lines)
 
 
-def _default_state_path() -> Path:
+def _state_dir_path() -> Path:
     base = os.environ.get("HOMEPORT_STATE_DIR") or os.environ.get("STATE_DIRECTORY") or "/var/lib/nas-monitor"
     first = str(base).split(":")[0].strip() or "/var/lib/nas-monitor"
-    return Path(first) / "notify-state.json"
+    return Path(first)
+
+
+def _default_state_path() -> Path:
+    return _state_dir_path() / "notify-state.json"
+
+
+def _md_expected_state_path() -> Path:
+    return _state_dir_path() / "md-expected.json"
+
+
+def _parse_md_expected_env(raw: str | None = None) -> dict[str, int]:
+    """Parse ``NAS_MONITOR_MD_EXPECTED=md0=1,md1=2`` operator overrides."""
+    if raw is None:
+        raw = os.environ.get("NAS_MONITOR_MD_EXPECTED", "")
+    expected: dict[str, int] = {}
+    for token in re.split(r"[,;\s]+", str(raw or "").strip()):
+        if not token:
+            continue
+        name, separator, count_text = token.partition("=")
+        name = name.strip()
+        count = as_int(count_text.strip())
+        if not separator or not re.fullmatch(r"md\d+", name) or count is None or count <= 0:
+            print("[md] ignored invalid expected member entry:", token, flush=True)
+            continue
+        expected[name] = count
+    return expected
+
+
+def _load_md_expected(path: str | Path | None = None) -> dict[str, int]:
+    target = Path(path) if path else _md_expected_state_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        print("[md] expected-member state load failed:", type(exc).__name__, flush=True)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    values = data.get("expectedMembers")
+    if not isinstance(values, dict):
+        return {}
+    expected: dict[str, int] = {}
+    for name, count in values.items():
+        count = as_int(count)
+        if re.fullmatch(r"[A-Za-z0-9:_.-]{1,128}", str(name)) and count is not None and count > 0:
+            expected[str(name)] = count
+    return expected
+
+
+def _save_md_expected(expected: dict[str, int], path: str | Path | None = None) -> bool:
+    target = Path(path) if path else _md_expected_state_path()
+    payload = json.dumps(
+        {"version": 1, "expectedMembers": expected},
+        ensure_ascii=False,
+        indent=2,
+        sort_keys=True,
+    ).encode("utf-8")
+    temp_name = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=".md-expected-", dir=str(target.parent))
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, target)
+        temp_name = None
+        dir_fd = os.open(str(target.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return True
+    except OSError as exc:
+        print("[md] expected-member state save failed:", type(exc).__name__, flush=True)
+        return False
+    finally:
+        if temp_name:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+
+
+def _update_md_expected(
+    expected: dict[str, int],
+    arrays: list[dict],
+    roles: dict[str, str],
+) -> bool:
+    """Raise the auto baseline for system arrays when their member count grows."""
+    changed = False
+    for array in arrays:
+        if not isinstance(array, dict):
+            continue
+        name = str(array.get("name") or "")
+        if roles.get(name) != "system":
+            continue
+        identity = str(array.get("uuid") or name)
+        total = as_int(array.get("total"))
+        if total is None or total <= 0:
+            continue
+        previous = as_int(expected.get(identity))
+        if previous is None or total > previous:
+            expected[identity] = total
+            changed = True
+    return changed
+
+
+def _decorate_md_arrays(
+    arrays: list[dict],
+    roles: dict[str, str],
+    expected: dict[str, int],
+    overrides: dict[str, int],
+) -> list[dict]:
+    decorated = []
+    for array in arrays or []:
+        if not isinstance(array, dict):
+            continue
+        item = dict(array)
+        name = str(item.get("name") or "")
+        identity = str(item.get("uuid") or name)
+        role = str(roles.get(name) or "unknown")
+        total = as_int(item.get("total"))
+        auto_expected = as_int(expected.get(identity))
+        override = as_int(overrides.get(name))
+        effective_expected = override if override is not None else auto_expected
+        item["role"] = role
+        item["expectedMembers"] = effective_expected
+        item["noRedundancy"] = bool(
+            role == "system"
+            and total is not None
+            and effective_expected is not None
+            and total < effective_expected
+        )
+        item["shrinkAccepted"] = bool(
+            override is not None
+            and auto_expected is not None
+            and total is not None
+            and total == override
+            and total < auto_expected
+        )
+        decorated.append(item)
+    return decorated
 
 
 def _read_wecom_url(path: str) -> str:
@@ -3277,7 +3446,7 @@ class Notifier:
 
         def signature(mapping):
             return {
-                key: (item.get("severity"), item.get("title"))
+                key: (item.get("severity"), _alert_signature_title(key, item))
                 for key, item in mapping.items()
             }
 
@@ -3422,6 +3591,8 @@ def build_snapshot(
     collector_ms: int,
     slow_ms: int | None = None,
     freshness: dict | None = None,
+    md_expected: dict[str, int] | None = None,
+    md_expected_overrides: dict[str, int] | None = None,
 ) -> dict:
     sensors = [dict(item) for item in (fast.get("sensors") or [])]
     fans = [dict(item) for item in (fast.get("fans") or [])]
@@ -3538,6 +3709,15 @@ def build_snapshot(
         "freshness": freshness,
     }
 
+    storage_usage = fast.get("storageUsage") or {}
+    md_roles = storage_usage.get("mdRoles") if isinstance(storage_usage, dict) else {}
+    md_arrays = _decorate_md_arrays(
+        slow.get("mdArrays", []),
+        md_roles if isinstance(md_roles, dict) else {},
+        md_expected if isinstance(md_expected, dict) else {},
+        md_expected_overrides if isinstance(md_expected_overrides, dict) else {},
+    )
+
     snapshot = {
         "meta": meta,
         "system": system,
@@ -3547,9 +3727,11 @@ def build_snapshot(
             "arc": arc,
             "disks": disks,
             "smartSummary": smart_summary,
-            "mdArrays": slow.get("mdArrays", []),
+            "mdArrays": md_arrays,
+            "mdRoles": md_roles if isinstance(md_roles, dict) else {},
+            "systemDisk": storage_usage.get("systemDisk") if isinstance(storage_usage, dict) else None,
             "docker": slow.get("docker", {}),
-            "usage": fast.get("storageUsage") or {},
+            "usage": storage_usage,
             "usageStatus": fast.get("storageStatus") or {},
         },
         "thermal": thermal,
@@ -3793,6 +3975,8 @@ class Collector:
         self._fast: dict | None = None
         self._fast_ms = 0
         self.slow_budget = max(6.0, min(25.0, self.smart_interval * 0.6))
+        self._md_expected = _load_md_expected()
+        self._md_expected_overrides = _parse_md_expected_env()
         self._notifier: Notifier | None = None
         webhook_url = _resolve_wecom_webhook()
         if webhook_url:
@@ -3841,7 +4025,24 @@ class Collector:
                     "slowAttemptAt": iso_at(self._slow_attempt_at),
                     "slowError": self._slow_error or None,
                 }
-            snapshot = build_snapshot(fast, slow, history, collector_ms, slow_ms, freshness)
+            storage_usage = fast.get("storageUsage") or {}
+            md_roles = storage_usage.get("mdRoles") if isinstance(storage_usage, dict) else {}
+            if _update_md_expected(
+                self._md_expected,
+                slow.get("mdArrays") or [],
+                md_roles if isinstance(md_roles, dict) else {},
+            ):
+                _save_md_expected(self._md_expected)
+            snapshot = build_snapshot(
+                fast,
+                slow,
+                history,
+                collector_ms,
+                slow_ms,
+                freshness,
+                md_expected=self._md_expected,
+                md_expected_overrides=self._md_expected_overrides,
+            )
             with self._lock:
                 self._snapshot = snapshot
             self._fast_ready.set()
@@ -4287,6 +4488,47 @@ class MonitorHTTPServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 
 
+def format_md_list(arrays: list[dict], usage: dict) -> str:
+    """Format all md arrays and identify the array carrying the root filesystem."""
+    md_roles = usage.get("mdRoles") if isinstance(usage, dict) else {}
+    md_roles = md_roles if isinstance(md_roles, dict) else {}
+    system_disk = usage.get("systemDisk") if isinstance(usage, dict) else {}
+    system_disk = system_disk if isinstance(system_disk, dict) else {}
+    root_source = ((system_disk.get("root") or {}).get("source") or "").strip()
+    lines = []
+    if system_disk.get("kind") == "md" and system_disk.get("name"):
+        lines.append(
+            "系统盘：" + str(system_disk.get("name")) + "（系统盘阵列；/ 位于 " + (root_source or "—") + "）"
+        )
+    elif system_disk.get("kind") == "disk" and system_disk.get("name"):
+        lines.append(
+            "系统盘：" + str(system_disk.get("name")) + "（单盘；/ 位于 " + (root_source or "—") + "）"
+        )
+    else:
+        lines.append("系统盘：无法识别")
+    lines.append("")
+    if not arrays:
+        lines.append("MD 阵列：无")
+        return "\n".join(lines)
+    lines.append("MD 阵列：")
+    labels = {"ONLINE": "正常", "DEGRADED": "降级", "FAILED": "故障"}
+    role_labels = {"system": "系统盘", "storage": "存储空间", "unknown": "无法判断"}
+    for array in arrays:
+        name = str(array.get("name") or "md")
+        role = str(md_roles.get(name) or "unknown")
+        health = str(array.get("health") or "").upper()
+        active = array.get("active")
+        total = array.get("total")
+        marker = "*" if role == "system" else " "
+        lines.append(
+            marker + " " + name + "  " + str(array.get("level") or "?").upper()
+            + "  " + str(active if active is not None else "?") + "/" + str(total if total is not None else "?")
+            + "  " + labels.get(health, health or "未知")
+            + "  " + role_labels.get(role, "无法判断")
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="HOMEPORT NAS status collector and dashboard")
     parser.add_argument("--host", default="0.0.0.0", help="listen address (default: 0.0.0.0)")
@@ -4301,7 +4543,13 @@ def main() -> None:
         help="comma-separated Host header allowlist; empty disables the check",
     )
     parser.add_argument("--test-notify", action="store_true", help="send a WeCom test message and exit")
+    parser.add_argument("--md-list", action="store_true", help="list all md arrays and identify the system array")
     args = parser.parse_args()
+
+    if args.md_list:
+        usage = storage_scan.scan_local_storage()
+        print(format_md_list(collect_mdraid(), usage))
+        raise SystemExit(0)
 
     if args.test_notify:
         webhook = _resolve_wecom_webhook()
