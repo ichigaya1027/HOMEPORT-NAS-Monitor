@@ -515,6 +515,7 @@
           {
             name: "vault",
             health: "ONLINE",
+            raidLevel: "RAIDZ2",
             sizeBytes: poolSize,
             allocBytes: poolAlloc,
             freeBytes: poolFree,

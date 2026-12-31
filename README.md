@@ -53,7 +53,7 @@
 | 告警 | SMART / ZFS / 温度 / 容量 / UPS 汇总，按严重程度排序 |
 | 处理器与内存 | CPU / 内存环形仪表、负载均值、频率、进程数、交换空间、32 线程负载条、趋势窗口（默认约 5 分钟，随采样间隔变化） |
 | 总览 · 存储空间占用 | 汇总所有本地存储对象（ZFS 池按逻辑容量计一次，非 ZFS 的独立单盘/单分区文件系统按实际文件系统身份去重），显示已用 / 总量、使用率进度条和剩余容量；总量只算用户可用容量，不含 ZFS 池级保留和文件系统 root 保留块 |
-| ZFS 存储池 | 健康状态、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限，以及 ARC 命中率与占用趋势 |
+| ZFS 存储池 | 健康状态、RAID 级别（条带 / 镜像 / RAIDZ1–3）、实时读写速度、碎片率、去重比、数据校验结果、数据集占用、ARC 命中 / 数据 / 元数据 / 上限，以及 ARC 命中率与占用趋势 |
 | 存储空间 | 同级列出 ZFS 池与独立本地文件系统（ZFS / Btrfs / ext4 / XFS / F2FS 等），显示名称、类型、挂载点、已用 / 总量、可用容量、使用率和进度条；底层 MD / LVM / ZFS 成员设备不重复累加 |
 | 温度与散热 | CPU、独立显卡、NVMe、RECC 内存、主板温度，风扇转速，APC UPS 状态；硬盘温度在下方硬盘详情 |
 
@@ -450,7 +450,7 @@ sudo /usr/bin/python3 /opt/nas-monitor/server/nas_monitor.py --test-notify
 | GPU | `nvidia-smi`，或 `/sys/class/drm` 的 AMD / Intel 传感器；功耗来自 hwmon / nvidia-smi |
 | ZFS 容量 / 健康 | `zpool list` |
 | ZFS 池读写速度 | `/proc/spl/kstat/zfs/<pool>/iostats` 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 `objset-*` 的 `nread` / `nwritten`） |
-| ZFS Scrub / 错误 | `zpool status -P` |
+| ZFS Scrub / 错误 / RAID 级别 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
 | 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`（独立模块 `server/storage_scan.py`，每 30 秒在可终止的子进程中扫描且不占用 5 秒快采链路，避免异常挂载点的 `statvfs()` 阻塞采集；ZFS 命令结果复用快采与慢采缓存；按最终逻辑文件系统身份去重，系统根/引导分区不计；沿 MD / LVM 依赖追踪底层设备；总量为 `used + available`，ZFS 只用根数据集口径，与 `df` / fnOS 一致） |

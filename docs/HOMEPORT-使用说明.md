@@ -69,7 +69,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | 告警 | 按严重程度排序的 SMART、ZFS、温度、电压、阵列、光模块告警 |
 | 处理器与内存 | 环形仪表、功耗、负载均值、频率、进程、交换空间、每核心负载、趋势图 |
 | 机器配置 | CPU、显卡、内存、主板、Debian、内核、硬盘数量与型号、网卡、电压 |
-| ZFS 存储池 | 健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势 |
+| ZFS 存储池 | 健康、RAID 级别（条带 / 镜像 / RAIDZ1–3）、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势 |
 | 存储空间 | 同级列出 ZFS 池与独立本地文件系统（ZFS / Btrfs / ext4 / XFS / F2FS 等），显示名称、类型、挂载点、已用 / 总量、可用容量、使用率和进度条 |
 | 温度与散热 | CPU / 独立显卡 / NVMe / RECC / 主板温度、风扇、UPS；硬盘温度只在硬盘详情 |
 
@@ -93,7 +93,7 @@ HOMEPORT 是一个面向 Debian NAS 的只读运行状态面板，把 CPU、内�
 | GPU | `nvidia-smi`，或 AMD / Intel DRM、hwmon |
 | ZFS 池容量 / 健康 | `zpool list` |
 | ZFS 池读写速度 | `/proc/spl/kstat/zfs/<pool>/iostats` 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 `objset-*` 的 `nread` / `nwritten`） |
-| ZFS 数据校验 / 错误 | `zpool status -P` |
+| ZFS 数据校验 / 错误 / RAID 级别 | `zpool status -P` |
 | ZFS 数据集 | `zfs list -Hp` |
 | ARC 命中率 / 占用 | `/proc/spl/kstat/zfs/arcstats` 的 hits / misses 差分与 size / c_max |
 | 存储空间汇总 | `/proc/self/mountinfo` + `statvfs` + `zpool list` + `zfs list` + `/sys/class/block`；每 30 秒在独立可终止子进程中扫描（`statvfs()` 阻塞不会拖住 5 秒快采链路），ZFS 命令结果复用后台采集缓存；按最终逻辑文件系统身份去重，沿 MD / LVM 依赖追踪底层设备，系统根/引导分区不计；总量为 `used + available`，不含文件系统保留空间；ZFS 无根数据集容量时不回退到 zpool 物理容量，扫描状态见 `storage.usageStatus` |

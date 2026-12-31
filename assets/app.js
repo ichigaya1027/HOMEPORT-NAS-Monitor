@@ -1087,6 +1087,7 @@
     const pool = pools.find(function (item) { return item.name === state.selectedPool; }) || pools[0] || null;
     if (!pool) {
       setText("poolName", "未检测到 ZFS");
+      setText("poolRaidLevel", "—");
       const badge = $("#poolHealthBadge");
       if (badge) {
         badge.className = "health-badge";
@@ -1103,6 +1104,7 @@
       if (datasets) datasets.innerHTML = '<p class="disk-unavailable">未检测到可用的 ZFS 数据集。</p>';
     } else {
       setText("poolName", pool.name);
+      setText("poolRaidLevel", pool.raidLevel || "未知");
       const badge = $("#poolHealthBadge");
       if (badge) {
         badge.className = "health-badge " + poolHealthClass(pool.health);

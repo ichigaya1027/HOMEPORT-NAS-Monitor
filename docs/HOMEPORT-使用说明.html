@@ -411,7 +411,7 @@ body {
 </tr>
 <tr>
 <td>ZFS 存储池</td>
-<td>健康、容量、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势</td>
+<td>健康、RAID 级别（条带 / 镜像 / RAIDZ1–3）、实时读写速度、碎片率、去重比、数据校验、数据集、ARC 命中率与占用趋势</td>
 </tr>
 <tr>
 <td>存储空间</td>
@@ -483,7 +483,7 @@ body {
 <td><code>/proc/spl/kstat/zfs/&lt;pool&gt;/iostats</code> 的 Arc / Direct 字节计数差分（OpenZFS 2.3+；旧版回退汇总 <code>objset-*</code> 的 <code>nread</code> / <code>nwritten</code>）</td>
 </tr>
 <tr>
-<td>ZFS 数据校验 / 错误</td>
+<td>ZFS 数据校验 / 错误 / RAID 级别</td>
 <td><code>zpool status -P</code></td>
 </tr>
 <tr>

@@ -177,6 +177,101 @@ class ZfsDataErrorTests(unittest.TestCase):
         self.assertEqual(match[0]["severity"], "warning")
 
 
+class ZfsRaidLevelTests(unittest.TestCase):
+    @staticmethod
+    def _status(pool, body):
+        return "\n".join([
+            "  pool: " + pool,
+            " state: ONLINE",
+            "config:",
+            "",
+            "\tNAME  STATE  READ WRITE CKSUM",
+            "\t" + pool + "  ONLINE  0 0 0",
+        ] + list(body) + ["", "errors: No known data errors"])
+
+    def test_single_device_pool_is_stripe(self):
+        output = self._status("tank", ["\t  /dev/disk/by-partuuid/abc  ONLINE  0 0 0"])
+        self.assertEqual(nas_monitor.zpool_raid_level(output, "tank"), "条带")
+
+    def test_named_vdev_raid_levels(self):
+        cases = [
+            ("mirror-0", "镜像"),
+            ("raidz1-0", "RAIDZ1"),
+            ("raidz2-0", "RAIDZ2"),
+            ("raidz3-0", "RAIDZ3"),
+            ("draid1:4d:12c:2s-0", "dRAID1"),
+        ]
+        for vdev, expected in cases:
+            with self.subTest(vdev=vdev):
+                output = self._status("tank", [
+                    "\t  " + vdev + "  ONLINE  0 0 0",
+                    "\t    /dev/sda  ONLINE  0 0 0",
+                    "\t    /dev/sdb  ONLINE  0 0 0",
+                ])
+                self.assertEqual(nas_monitor.zpool_raid_level(output, "tank"), expected)
+
+    def test_multiple_top_level_vdevs_are_counted(self):
+        output = self._status("tank", [
+            "\t  mirror-0  ONLINE  0 0 0",
+            "\t    /dev/sda  ONLINE  0 0 0",
+            "\t    /dev/sdb  ONLINE  0 0 0",
+            "\t  mirror-1  ONLINE  0 0 0",
+            "\t    /dev/sdc  ONLINE  0 0 0",
+            "\t    /dev/sdd  ONLINE  0 0 0",
+        ])
+        self.assertEqual(nas_monitor.zpool_raid_level(output, "tank"), "2×镜像")
+
+        mixed = self._status("tank", [
+            "\t  /dev/sda  ONLINE  0 0 0",
+            "\t  /dev/sdb  ONLINE  0 0 0",
+            "\t  mirror-0  ONLINE  0 0 0",
+            "\t    /dev/sdc  ONLINE  0 0 0",
+            "\t    /dev/sdd  ONLINE  0 0 0",
+        ])
+        self.assertEqual(nas_monitor.zpool_raid_level(mixed, "tank"), "条带 + 镜像")
+
+    def test_auxiliary_sections_are_not_data_raid_level(self):
+        output = self._status("tank", [
+            "\t  raidz2-0  ONLINE  0 0 0",
+            "\t    /dev/sda  ONLINE  0 0 0",
+            "\tlogs",
+            "\t  /dev/sdb  ONLINE  0 0 0",
+            "\tcache",
+            "\t  /dev/sdc  ONLINE  0 0 0",
+            "\tspares",
+            "\t  /dev/sdd  ONLINE  0 0 0",
+            "\tspecial",
+            "\t  mirror-0  ONLINE  0 0 0",
+            "\t    /dev/sde  ONLINE  0 0 0",
+            "\t    /dev/sdf  ONLINE  0 0 0",
+        ])
+        self.assertEqual(nas_monitor.zpool_raid_level(output, "tank"), "RAIDZ2")
+
+    def test_enrich_pools_exposes_raid_level(self):
+        output = self._status("tank", [
+            "\t  raidz2-0  ONLINE  0 0 0",
+            "\t    /dev/sda  ONLINE  0 0 0",
+        ])
+        with mock.patch.object(nas_monitor, "command_path", return_value="/usr/sbin/zpool"), \
+                mock.patch.object(nas_monitor, "run", return_value=(0, output, "")), \
+                mock.patch.object(nas_monitor, "collect_datasets", return_value=[]):
+            enriched, _ = nas_monitor.enrich_pools([{"name": "tank"}])
+        self.assertEqual(enriched[0]["raidLevel"], "RAIDZ2")
+
+    def test_pool_card_renders_raid_level(self):
+        html = (ROOT / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="poolRaidLevel"', html)
+        self.assertIn("RAID 级别", html)
+        app = (ROOT / "assets/app.js").read_text(encoding="utf-8")
+        start = app.index("function renderZfs()")
+        end = app.index("function renderArcTrend()", start)
+        block = app[start:end]
+        self.assertIn('setText("poolRaidLevel", pool.raidLevel || "未知")', block)
+        self.assertIn('setText("poolRaidLevel", "—")', block)
+        demo = (ROOT / "assets/demo-data.js").read_text(encoding="utf-8")
+        self.assertIn('raidLevel: "RAIDZ2"', demo)
+
+
 class PoolIoTrackerTests(unittest.TestCase):
     def _write_iostats(self, pool_dir, read_bytes, write_bytes, direct_read=0, direct_write=0):
         (pool_dir / "iostats").write_text(
@@ -295,6 +390,7 @@ class PoolMergeTests(unittest.TestCase):
             "errors": "No known data errors",
             "scan": {"type": "scrub", "state": "FINISHED"},
             "datasets": [{"name": "tank/photos"}],
+            "raidLevel": "RAIDZ2",
         }]
         merged = nas_monitor.merge_pools(fast_pools, slow_pools)
         self.assertEqual(len(merged), 1)
@@ -304,6 +400,7 @@ class PoolMergeTests(unittest.TestCase):
         self.assertEqual(merged[0]["writeBps"], 456)
         self.assertEqual(merged[0]["errors"], "No known data errors")
         self.assertEqual(merged[0]["datasets"], [{"name": "tank/photos"}])
+        self.assertEqual(merged[0]["raidLevel"], "RAIDZ2")
 
     def test_empty_fast_result_keeps_cached_pools(self):
         slow_pools = [{"name": "tank", "errors": "No known data errors"}]

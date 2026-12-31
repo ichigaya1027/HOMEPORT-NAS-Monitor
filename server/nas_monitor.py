@@ -926,7 +926,7 @@ def merge_pools(fast_pools: list[dict], slow_pools: list[dict]) -> list[dict]:
         pool = dict(item)
         cached = slow_by_name.get(pool.get("name"))
         if cached:
-            for key in ("errors", "status", "action", "scan", "datasets"):
+            for key in ("errors", "status", "action", "scan", "datasets", "raidLevel"):
                 if key in cached:
                     pool[key] = cached[key]
         merged.append(pool)
@@ -1068,6 +1068,99 @@ def parse_zpool_status(output: str, pool_name: str) -> tuple[dict | None, str, d
     return scan, errors, members, status, action
 
 
+def _zfs_raid_vdev_label(token: str) -> str | None:
+    """Return a display label for a top-level ZFS data vdev name."""
+    name = str(token or "").strip().lower()
+    if name == "mirror" or name.startswith("mirror-"):
+        return "镜像"
+    match = re.match(r"^(raidz[123]?|draid[123]?)(?:[-:]|$)", name)
+    if not match:
+        return None
+    kind = match.group(1)
+    digits = kind[5:] or "1"
+    if kind.startswith("draid"):
+        return "dRAID" + digits
+    return "RAIDZ" + digits
+
+
+def _zfs_raid_is_leaf_device(token: str) -> bool:
+    value = str(token or "").strip()
+    if value.startswith("/"):
+        return True
+    return bool(re.match(
+        r"^(?:sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+|md\d+|dm-\d+)",
+        value.lower(),
+    ))
+
+
+def zpool_raid_level(output: str, pool_name: str) -> str:
+    """Describe the data-vdev layout from ``zpool status -P`` output.
+
+    The pool is a stripe when its top-level data vdevs are plain devices.
+    Named top-level mirror/RAIDZ/dRAID vdevs are reported by type and count.
+    Special, log, cache, spare and dedup sections are not part of the data
+    RAID level.
+    """
+    in_config = False
+    section = "data"
+    root_indent = None
+    vdev_indent = None
+    has_stripe = False
+    named: list[str] = []
+    unknown = False
+
+    for raw in (output or "").splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped == "config:":
+            in_config = True
+            continue
+        if not in_config:
+            continue
+        if stripped.startswith("errors:"):
+            break
+        if stripped.startswith("NAME"):
+            continue
+        tokens = stripped.split()
+        if not tokens:
+            continue
+        if root_indent is None:
+            if tokens[0] == pool_name:
+                root_indent = len(raw) - len(raw.lstrip())
+            continue
+        if tokens[0] in ("logs", "cache", "spares", "special", "dedup") and len(tokens) == 1:
+            section = tokens[0]
+            continue
+        if section != "data":
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if indent <= root_indent:
+            continue
+        if vdev_indent is None:
+            vdev_indent = indent
+        if indent != vdev_indent:
+            continue
+        token = tokens[0]
+        label = _zfs_raid_vdev_label(token)
+        if label:
+            named.append(label)
+        elif _zfs_raid_is_leaf_device(token):
+            has_stripe = True
+        else:
+            unknown = True
+
+    if unknown:
+        return "未知"
+    parts: list[str] = []
+    if has_stripe:
+        parts.append("条带")
+    counts = Counter(named)
+    for label, count in counts.items():
+        parts.append(label if count == 1 else str(count) + "×" + label)
+    return " + ".join(parts) if parts else "未知"
+
+
 def collect_datasets(pool_name: str) -> list[dict]:
     zfs = command_path("zfs")
     if not zfs:
@@ -1109,6 +1202,7 @@ def enrich_pools(
         if code != 0:
             continue
         scan, errors, pool_members, status, action = parse_zpool_status(output, pool["name"])
+        pool["raidLevel"] = zpool_raid_level(output, pool["name"])
         if scan:
             pool["scan"] = scan
         pool["errors"] = errors or ""
