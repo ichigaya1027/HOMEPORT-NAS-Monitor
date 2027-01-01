@@ -668,6 +668,301 @@ class MonitorConcurrencyTests(unittest.TestCase):
             server.server_close()
 
 
+class HttpHeaderDeadlineTests(unittest.TestCase):
+    class FakeCollector:
+        def get_snapshot(self, timeout=0.1):
+            return None
+
+    class SlowStatusCollector:
+        def get_snapshot(self, timeout=0.1):
+            time.sleep(0.6)
+            return {"meta": fresh_meta(), "alerts": []}
+
+    class TrackingConnection:
+        def __init__(self):
+            self.shutdown_calls = []
+            self.shutdown_event = threading.Event()
+
+        def shutdown(self, how):
+            self.shutdown_calls.append(how)
+            self.shutdown_event.set()
+
+    class PausedWatchdogServer(nas_monitor.MonitorHTTPServer):
+        def __init__(self, *args, **kwargs):
+            self.watch_started = threading.Event()
+            self.watch_release = threading.Event()
+            super().__init__(*args, **kwargs)
+
+        def _watch_header_reads(self):
+            self.watch_started.set()
+            self.watch_release.wait()
+            super()._watch_header_reads()
+
+    def _start_server(self, collector=None, max_clients=32, server_class=None, handler=None):
+        server = (server_class or nas_monitor.MonitorHTTPServer)(
+            ("127.0.0.1", 0),
+            handler or nas_monitor.MonitorHandler,
+            collector or self.FakeCollector(),
+            max_clients=max_clients,
+        )
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        return server, thread
+
+    def _stop_server(self, server, thread):
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    def _recv_until_closed(self, client, timeout=2.0):
+        received = bytearray()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            client.settimeout(max(0.01, min(0.2, deadline - time.monotonic())))
+            try:
+                chunk = client.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return True, bytes(received)
+            if not chunk:
+                return True, bytes(received)
+            received.extend(chunk)
+        return False, bytes(received)
+
+    def test_slow_trickle_headers_hit_absolute_deadline(self):
+        server, thread = self._start_server(max_clients=1)
+        client = None
+        sender = None
+        try:
+            with mock.patch.object(nas_monitor, "HTTP_HEADER_TIMEOUT", 0.4):
+                client = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]), timeout=2
+                )
+                client.sendall(
+                    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: "
+                )
+
+                def trickle():
+                    try:
+                        for _ in range(15):
+                            time.sleep(0.1)
+                            client.sendall(b"x")
+                    except OSError:
+                        pass
+
+                sender = threading.Thread(target=trickle, daemon=True)
+                sender.start()
+                closed, received = self._recv_until_closed(client)
+                self.assertTrue(closed, "slow header connection was not closed")
+                self.assertFalse(received.startswith(b"HTTP/1.1 200"))
+                sender.join(timeout=2)
+        finally:
+            if sender is not None:
+                sender.join(timeout=2)
+            if client is not None:
+                client.close()
+            self._stop_server(server, thread)
+
+    def test_expired_header_read_releases_client_slot(self):
+        server, thread = self._start_server(max_clients=1)
+        try:
+            with mock.patch.object(nas_monitor, "HTTP_HEADER_TIMEOUT", 0.3):
+                slow = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]), timeout=2
+                )
+                try:
+                    slow.sendall(
+                        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: "
+                    )
+                    closed, _ = self._recv_until_closed(slow)
+                finally:
+                    slow.close()
+                self.assertTrue(closed)
+
+            available = False
+            for _ in range(20):
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_address[1], timeout=2
+                )
+                try:
+                    connection.request("GET", "/")
+                    response = connection.getresponse()
+                    response.read()
+                    if response.status == 200:
+                        available = True
+                        break
+                except OSError:
+                    pass
+                finally:
+                    connection.close()
+                time.sleep(0.05)
+            self.assertTrue(available, "connection slot was not released")
+        finally:
+            self._stop_server(server, thread)
+
+    def test_finished_header_read_before_watchdog_does_not_close_connection(self):
+        class PauseAfterHeaderHandler(nas_monitor.MonitorHandler):
+            def parse_request(self):
+                ok = super().parse_request()
+                if ok:
+                    self.server.headers_done.set()
+                    self.server.allow_route.wait(2)
+                return ok
+
+            def do_GET(self):
+                self.server.route_entered.set()
+                self._send(200, b"ok", "text/plain; charset=utf-8")
+
+        clock = {"now": 1000.0}
+
+        def fake_monotonic():
+            return clock["now"]
+
+        server = None
+        thread = None
+        client = None
+        canary_token = None
+        try:
+            with mock.patch.object(nas_monitor.time, "monotonic", fake_monotonic):
+                server, thread = self._start_server(
+                    server_class=self.PausedWatchdogServer,
+                    handler=PauseAfterHeaderHandler,
+                )
+                server.headers_done = threading.Event()
+                server.allow_route = threading.Event()
+                server.route_entered = threading.Event()
+                self.assertTrue(server.watch_started.wait(2))
+                client = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]), timeout=2
+                )
+                client.sendall(
+                    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                self.assertTrue(server.headers_done.wait(2))
+                with server._header_reads_cond:
+                    self.assertEqual(server._header_reads, {})
+
+                clock["now"] += nas_monitor.HTTP_HEADER_TIMEOUT + 1.0
+                canary = self.TrackingConnection()
+                with server._header_reads_cond:
+                    canary_token = server._begin_header_read(canary)
+                    server._header_reads[canary_token]["deadline"] = clock["now"] - 1.0
+                server.watch_release.set()
+                self.assertTrue(canary.shutdown_event.wait(2))
+                self.assertEqual(canary.shutdown_calls, [socket.SHUT_RDWR])
+                self.assertTrue(server._finish_header_read(canary_token))
+                canary_token = None
+
+                server.allow_route.set()
+                client.settimeout(2)
+                response = client.recv(4096)
+                self.assertIn(b"HTTP/1.1 200", response)
+                self.assertTrue(server.route_entered.is_set())
+        finally:
+            if server is not None:
+                server.allow_route.set()
+                server.watch_release.set()
+                if canary_token is not None:
+                    server._finish_header_read(canary_token)
+            if client is not None:
+                client.close()
+            if server is not None:
+                self._stop_server(server, thread)
+
+    def test_expired_header_without_watchdog_is_not_routed(self):
+        class RejectProbeHandler(nas_monitor.MonitorHandler):
+            def parse_request(self):
+                result = super().parse_request()
+                self.server.parse_results.append(result)
+                self.server.parse_done.set()
+                return result
+
+            def do_GET(self):
+                self.server.route_entered.set()
+                self._send(200, b"route", "text/plain; charset=utf-8")
+
+        server = None
+        thread = None
+        client = None
+        try:
+            server, thread = self._start_server(
+                server_class=self.PausedWatchdogServer,
+                handler=RejectProbeHandler,
+            )
+            server.parse_results = []
+            server.parse_done = threading.Event()
+            server.route_entered = threading.Event()
+            self.assertTrue(server.watch_started.wait(2))
+            with mock.patch.object(nas_monitor, "HTTP_HEADER_TIMEOUT", 0.0):
+                client = socket.create_connection(
+                    ("127.0.0.1", server.server_address[1]), timeout=2
+                )
+                client.sendall(
+                    b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                self.assertTrue(server.parse_done.wait(2))
+                closed, received = self._recv_until_closed(client)
+            self.assertTrue(closed)
+            self.assertEqual(server.parse_results, [False])
+            self.assertFalse(server.route_entered.is_set())
+            self.assertNotIn(b"HTTP/1.1 200", received)
+        finally:
+            if server is not None:
+                server.watch_release.set()
+            if client is not None:
+                client.close()
+            if server is not None:
+                self._stop_server(server, thread)
+
+    def test_slow_status_after_complete_headers_is_not_cut_off(self):
+        server, thread = self._start_server(self.SlowStatusCollector())
+        try:
+            with mock.patch.object(nas_monitor, "HTTP_HEADER_TIMEOUT", 0.25):
+                started = time.monotonic()
+                with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/api/status" % server.server_address[1],
+                    timeout=3,
+                ) as response:
+                    payload = json.loads(response.read())
+                    self.assertEqual(response.status, 200)
+                self.assertGreaterEqual(time.monotonic() - started, 0.5)
+                self.assertIn("meta", payload)
+        finally:
+            self._stop_server(server, thread)
+
+    def test_keepalive_normal_requests_still_work(self):
+        server, thread = self._start_server()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_address[1], timeout=2
+        )
+        try:
+            for _ in range(2):
+                connection.request("GET", "/")
+                response = connection.getresponse()
+                response.read()
+                self.assertEqual(response.status, 200)
+        finally:
+            connection.close()
+            self._stop_server(server, thread)
+
+    def test_header_watchdog_stops_with_server(self):
+        server, thread = self._start_server()
+        watchdog = server._header_watch_thread
+        try:
+            self.assertTrue(watchdog.is_alive())
+        finally:
+            self._stop_server(server, thread)
+        self.assertFalse(watchdog.is_alive())
+        server.server_close()
+
+
 class InstallScriptWecomHardeningTests(unittest.TestCase):
     def test_wecom_directory_permissions_and_exit_cleanup(self):
         text = (ROOT / "install.sh").read_text(encoding="utf-8")

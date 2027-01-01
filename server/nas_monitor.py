@@ -59,6 +59,10 @@ DEFAULT_STORAGE_INTERVAL = 30
 STORAGE_SCAN_TIMEOUT = 15.0
 DOCKER_MAX_RESPONSE = 8 * 1024 * 1024
 MAX_CLIENTS = 32
+# Absolute wall-clock budget for reading a request line and its headers.
+# The socket timeout below only limits a single blocking operation, so a
+# client trickling bytes could otherwise keep a handler thread forever.
+HTTP_HEADER_TIMEOUT = 15.0
 COMMAND_ENV = dict(os.environ, LC_ALL="C", LANG="C")
 NOTIFY_REPEAT_SECONDS = 6 * 60 * 60
 NOTIFY_DAILY_HOUR = 8
@@ -4414,7 +4418,8 @@ class Collector:
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "HOMEPORT/" + VERSION
     protocol_version = "HTTP/1.1"
-    # Do not let an idle keep-alive client pin a handler thread forever.
+    # Per-socket idle/read/write timeout.  The absolute total budget for a
+    # request line plus headers is enforced by MonitorHTTPServer.
     timeout = 15
 
     def log_message(self, fmt: str, *args) -> None:
@@ -4428,6 +4433,43 @@ class MonitorHandler(BaseHTTPRequestHandler):
         if fmt == "Request timed out: %r" and args and isinstance(args[0], TimeoutError):
             return
         super().log_error(fmt, *args)
+
+    def handle_one_request(self) -> None:
+        token = self.server._begin_header_read(self.connection)
+        self._header_read_token = token
+        self._header_read_expired = False
+        try:
+            super().handle_one_request()
+        except OSError:
+            expired = self._header_read_expired
+            if not expired and self._header_read_token is token:
+                expired = self.server._finish_header_read(token)
+                self._header_read_token = None
+                self._header_read_expired = expired
+            if not expired:
+                raise
+            self.close_connection = True
+        finally:
+            if self._header_read_token is token:
+                expired = self.server._finish_header_read(token)
+                self._header_read_token = None
+                self._header_read_expired = expired
+                if expired:
+                    self.close_connection = True
+
+    def parse_request(self) -> bool:
+        token = self._header_read_token
+        try:
+            ok = super().parse_request()
+        finally:
+            if self._header_read_token is token:
+                expired = self.server._finish_header_read(token)
+                self._header_read_token = None
+                self._header_read_expired = expired
+        if self._header_read_expired:
+            self.close_connection = True
+            return False
+        return ok
 
     def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None) -> None:
         self.send_response(status)
@@ -4550,7 +4592,81 @@ class MonitorHTTPServer(ThreadingHTTPServer):
         self.collector = collector
         self._client_slots = threading.BoundedSemaphore(max(1, int(max_clients)))
         self.allowed_hosts = parse_allowed_hosts(allowed_hosts)
+        self._header_reads = {}
+        self._header_reads_cond = threading.Condition()
+        self._header_watch_stop = False
+        self._header_watch_thread = None
         super().__init__(address, handler)
+        self._header_watch_thread = threading.Thread(
+            target=self._watch_header_reads,
+            name="homeport-header-watchdog",
+            daemon=True,
+        )
+        self._header_watch_thread.start()
+
+    def _begin_header_read(self, connection) -> object:
+        token = object()
+        with self._header_reads_cond:
+            self._header_reads[token] = {
+                "connection": connection,
+                "deadline": time.monotonic() + HTTP_HEADER_TIMEOUT,
+                "expired": False,
+            }
+            self._header_reads_cond.notify_all()
+        return token
+
+    def _finish_header_read(self, token) -> bool:
+        with self._header_reads_cond:
+            record = self._header_reads.pop(token, None)
+            if record is None:
+                return True
+            expired = bool(record["expired"])
+            if not expired and time.monotonic() >= record["deadline"]:
+                expired = True
+                record["expired"] = True
+            self._header_reads_cond.notify_all()
+        return expired
+
+    def _watch_header_reads(self) -> None:
+        while True:
+            expired = []
+            with self._header_reads_cond:
+                if self._header_watch_stop:
+                    return
+                if not self._header_reads:
+                    self._header_reads_cond.wait()
+                    continue
+                now = time.monotonic()
+                next_deadline = None
+                for record in self._header_reads.values():
+                    if record["expired"]:
+                        continue
+                    deadline = record["deadline"]
+                    if deadline <= now:
+                        record["expired"] = True
+                        expired.append(record["connection"])
+                    elif next_deadline is None or deadline < next_deadline:
+                        next_deadline = deadline
+                if not expired:
+                    if next_deadline is None:
+                        self._header_reads_cond.wait()
+                    else:
+                        self._header_reads_cond.wait(max(0.0, next_deadline - time.monotonic()))
+                    continue
+            for connection in expired:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def server_close(self) -> None:
+        with self._header_reads_cond:
+            self._header_watch_stop = True
+            self._header_reads_cond.notify_all()
+        thread = self._header_watch_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        super().server_close()
 
     def process_request(self, request, client_address) -> None:
         if not self._client_slots.acquire(blocking=False):
