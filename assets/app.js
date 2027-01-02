@@ -473,14 +473,14 @@
         if (disk.health === "FAILED") {
           alerts.push({
             severity: "critical",
-            title: disk.id + " SMART 检测失败",
+            title: (disk.displayName || disk.id) + " SMART 检测失败",
             detail: "硬盘可能即将失效，请立即备份数据并更换。",
             source: "SMART"
           });
         } else if (disk.health === "WARNING" && disk.issues && disk.issues.length) {
           alerts.push({
             severity: "warning",
-            title: "硬盘 " + disk.id + " 出现 SMART 异常",
+            title: "硬盘 " + (disk.displayName || disk.id) + " 出现 SMART 异常",
             detail: disk.issues.map(function (issue) { return issue.name + " = " + issue.raw; }).join("，"),
             source: "SMART"
           });
@@ -1445,7 +1445,7 @@
         }).join(" · ");
         banner.hidden = false;
         banner.className = "smart-banner" + (critical ? " is-critical" : "");
-        banner.innerHTML = icon("alert") + "<div><strong>" + escapeHtml(disk.id) + (critical ? " 存在严重 SMART 异常" : " 发现 SMART 异常") + "</strong><span>" + escapeHtml(items || "请展开硬盘详情查看关键属性。") + "</span></div>";
+        banner.innerHTML = icon("alert") + "<div><strong>" + escapeHtml(disk.displayName || disk.id) + (critical ? " 存在严重 SMART 异常" : " 发现 SMART 异常") + "</strong><span>" + escapeHtml(items || "请展开硬盘详情查看关键属性。") + "</span></div>";
       } else {
         banner.hidden = true;
         banner.innerHTML = "";
@@ -1485,7 +1485,7 @@
           '<button class="disk-row" type="button" data-disk-id="' + escapeHtml(disk.id) + '" aria-expanded="' + expanded + '" aria-controls="' + escapeHtml(detailId) + '">' +
             '<span class="disk-model">' +
               '<span class="disk-type-icon">' + icon(typeIcon) + "</span>" +
-              '<span class="disk-model-copy"><strong>' + escapeHtml(disk.id) + " · " + escapeHtml(disk.model || "Unknown") + "</strong><span>" + escapeHtml((disk.serial || "SN —") + " · " + formatBytes(disk.sizeBytes)) + "</span></span>" +
+              '<span class="disk-model-copy"><strong>' + escapeHtml(disk.displayName || disk.id) + " · " + escapeHtml(disk.model || "Unknown") + "</strong><span>" + escapeHtml((disk.serial || "SN —") + " · " + formatBytes(disk.sizeBytes)) + "</span></span>" +
             "</span>" +
             '<span class="disk-role">' + escapeHtml(disk.role || "—") + "<em>" + escapeHtml(disk.pool || "—") + "</em></span>" +
             '<span class="disk-temp ' + diskTempClass(disk.type, temp, disk.tempSeverity) + '">' + (temp === null ? "—" : Math.round(temp) + "°C") + "</span>" +
@@ -1531,6 +1531,8 @@
     const history = Array.isArray(disk.history) ? disk.history : [];
     const meta = [
       ["序列号", disk.serial || "—"],
+      ["WWN", disk.wwn || "—"],
+      ["内部标识", disk.diskId || "—"],
       ["固件", disk.firmware || "—"],
       ["接口", disk.interface || disk.type || "—"],
       ["容量", formatBytes(disk.sizeBytes)],

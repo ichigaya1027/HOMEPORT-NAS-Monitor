@@ -42,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from collections import Counter, deque
@@ -76,6 +77,13 @@ SLOW_ALERT_PREFIXES = (
     "ups:",
     "thermal:disk:",
 )
+# D-002: 磁盘身份与移除确认参数。
+STATE_SCHEMA_VERSION = 2
+LEGACY_STATE_DIRNAME = "legacy-v1"
+MISSING_SCAN_CONFIRMATIONS = 3
+DISK_ID_RE = re.compile(r"disk-[0-9a-f]{12}")
+MD_ID_RE = re.compile(r"md-[A-Za-z0-9:_.-]{1,128}")
+GENERIC_ALERT_KEYS = {"system:warming", "zfs:no-pools", "smart:no-data", "smart:unavailable", "thermal:no-sensors"}
 POOL_IO_KSTAT_ROOT = Path("/proc/spl/kstat/zfs")
 POOL_IO_IOSTAT_FIELDS = (
     "arc_read_bytes",
@@ -1622,12 +1630,116 @@ class NetworkTracker:
 # ---------------------------------------------------------------------------
 
 
+def _disk_identity_counts(disks: list[dict]) -> tuple[Counter, Counter]:
+    """Count serial / wwn occurrences across the current physical disks."""
+    serial_counts: Counter = Counter()
+    wwn_counts: Counter = Counter()
+    for disk in disks:
+        serial = str(disk.get("serial") or "").strip()
+        wwn = str(disk.get("wwn") or "").strip()
+        if serial:
+            serial_counts[serial] += 1
+        if wwn:
+            wwn_counts[wwn] += 1
+    return serial_counts, wwn_counts
+
+
+def compute_display_names(disks: list[dict]) -> dict[str, str]:
+    """Map each disk id to its stable display name: SN -> WWN -> device.
+
+    A value used by more than one physical disk is never unique, so the
+    whole group falls back to the next level; device names are the last
+    resort and never merge two disks into one identity.
+    """
+    serial_counts, wwn_counts = _disk_identity_counts(disks)
+    names: dict[str, str] = {}
+    for disk in disks:
+        name = str(disk.get("id") or "")
+        if not name:
+            continue
+        serial = str(disk.get("serial") or "").strip()
+        wwn = str(disk.get("wwn") or "").strip()
+        if serial and serial_counts.get(serial) == 1:
+            names[name] = "SN" + serial
+        elif wwn and wwn_counts.get(wwn) == 1:
+            names[name] = "WWN " + wwn
+        else:
+            names[name] = name
+    return names
+
+
+def compute_disk_ids(
+    disks: list[dict],
+    known: dict,
+    *,
+    now: float | None = None,
+) -> dict[str, dict]:
+    """Assign a persistent internal ID to every physical disk present now.
+
+    Matching order is WWN first, then a unique serial; a disk whose strong
+    identifiers are unreadable or duplicated is a brand-new disk (or an
+    unidentifiable one) and gets a fresh random ID.  ``known`` maps
+    disk-id -> stored record from the StateStore.  Returns
+    disk-id -> {"id", "matched", "unstable"} records ready to commit.
+    """
+    now = now if now is not None else time.time()
+    serial_counts, wwn_counts = _disk_identity_counts(disks)
+    by_wwn: dict[str, str] = {}
+    by_serial: dict[str, str] = {}
+    for stored_id, record in (known or {}).items():
+        if not isinstance(record, dict):
+            continue
+        wwn = str(record.get("wwn") or "").strip()
+        serial = str(record.get("serial") or "").strip()
+        if wwn and wwn not in by_wwn:
+            by_wwn[wwn] = stored_id
+        if serial and serial not in by_serial:
+            by_serial[serial] = stored_id
+
+    result: dict[str, dict] = {}
+    for disk in disks:
+        name = str(disk.get("id") or "")
+        if not name:
+            continue
+        serial = str(disk.get("serial") or "").strip()
+        wwn = str(disk.get("wwn") or "").strip()
+        matched_id = None
+        matched = False
+        # WWN is the strongest identity; only trust a unique occurrence.
+        if wwn and wwn_counts.get(wwn) == 1:
+            candidate = by_wwn.get(wwn)
+            if candidate:
+                record = (known or {}).get(candidate) or {}
+                # Never bind two different WWNs through a shared serial.
+                if str(record.get("wwn") or "").strip() == wwn:
+                    matched_id = candidate
+                    matched = True
+        # A unique serial may only bind when neither side has a WWN.
+        if matched_id is None and serial and serial_counts.get(serial) == 1:
+            candidate = by_serial.get(serial)
+            if candidate:
+                record = (known or {}).get(candidate) or {}
+                record_wwn = str(record.get("wwn") or "").strip()
+                if not record_wwn or record_wwn == wwn:
+                    matched_id = candidate
+                    matched = True
+        if matched_id is None:
+            matched_id = "disk-" + uuid.uuid4().hex[:12]
+        unstable = not (matched and (wwn or serial))
+        result[name] = {
+            "id": matched_id,
+            "matched": matched,
+            "unstable": unstable,
+        }
+    return result
+
+
 def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | None = None, budget_seconds: float = 20.0) -> list[dict]:
     lsblk = command_path("lsblk")
     if not lsblk:
         return []
     code, output, _ = run(
-        [lsblk, "-J", "-b", "-o", "NAME,MODEL,SERIAL,SIZE,TYPE,ROTA,TRAN"],
+        [lsblk, "-J", "-b", "-o", "NAME,MODEL,SERIAL,SIZE,TYPE,ROTA,TRAN,WWN"],
         timeout=5,
     )
     if code != 0 or not output:
@@ -1659,6 +1771,10 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
             "device": "/dev/" + name,
             "model": (item.get("model") or "").strip() or "Unknown",
             "serial": (item.get("serial") or "").strip(),
+            "wwn": (item.get("wwn") or "").strip(),
+            "diskId": None,
+            "displayName": name,
+            "identityStable": False,
             "firmware": "",
             "interface": (item.get("tran") or disk_type).upper(),
             "type": disk_type,
@@ -2485,6 +2601,43 @@ def zfs_data_error_state(pool: dict) -> tuple[str, str]:
     return "errors", raw
 
 
+def _disk_display_from_record(record: dict) -> str:
+    """Stable display name for a stored disk record (SN -> WWN -> id)."""
+    serial = str(record.get("serial") or "").strip()
+    wwn = str(record.get("wwn") or "").strip()
+    if serial:
+        return "SN" + serial
+    if wwn:
+        return "WWN " + wwn
+    return str(record.get("id") or "")
+
+
+def _disk_alert_identity(disk: dict) -> tuple[str, str]:
+    """Return (alert key id, display name) for a disk.
+
+    The key uses the persistent internal disk ID so display-name switches
+    never create a new alert or a false recovery; disks without an ID fall
+    back to the device name, which is the last-resort identity.
+    """
+    disk_id = str(disk.get("diskId") or "").strip()
+    if not DISK_ID_RE.fullmatch(disk_id):
+        disk_id = str(disk.get("id") or "").strip()
+    display = str(disk.get("displayName") or disk.get("id") or "").strip()
+    return disk_id, display
+
+
+def _find_disk_by_key(disks: list[dict], disk_key: str) -> dict | None:
+    """Find a disk by its alert key identity (internal ID or device name)."""
+    for disk in disks:
+        if not isinstance(disk, dict):
+            continue
+        if str(disk.get("diskId") or "").strip() == disk_key:
+            return disk
+        if str(disk.get("id") or "").strip() == disk_key:
+            return disk
+    return None
+
+
 def derive_alerts(snapshot: dict) -> list[dict]:
     alerts = []
     storage = snapshot.get("storage", {})
@@ -2559,6 +2712,7 @@ def derive_alerts(snapshot: dict) -> list[dict]:
 
     for disk in storage.get("disks", []):
         issues = disk.get("issues") or []
+        disk_key_id, disk_label = _disk_alert_identity(disk)
         if disk.get("health") == "FAILED":
             issue_text = "，".join(
                 (str(issue.get("code")) + " " if issue.get("code") else "")
@@ -2569,22 +2723,22 @@ def derive_alerts(snapshot: dict) -> list[dict]:
             detail += "请立即备份数据，检查 0E、坏道等关键指标，必要时更换硬盘。"
             alerts.append({
                 "severity": "critical",
-                "title": "硬盘 " + str(disk.get("id")) + " 出现严重 SMART 异常",
+                "title": "硬盘 " + disk_label + " 出现严重 SMART 异常",
                 "detail": detail,
                 "source": "SMART",
-                "key": "smart:disk:" + str(disk.get("id")),
+                "key": "smart:disk:" + disk_key_id,
             })
         elif issues:
             alerts.append({
                 "severity": "warning",
-                "title": "硬盘 " + str(disk.get("id")) + " 出现 SMART 异常",
+                "title": "硬盘 " + disk_label + " 出现 SMART 异常",
                 "detail": "，".join(
                     (str(issue.get("code")) + " " if issue.get("code") else "")
                     + str(issue.get("name")) + " = " + str(issue.get("raw"))
                     for issue in issues[:3]
                 ),
                 "source": "SMART",
-                "key": "smart:disk:" + str(disk.get("id")),
+                "key": "smart:disk:" + disk_key_id,
             })
 
     disks = storage.get("disks") or []
@@ -2662,12 +2816,13 @@ def derive_alerts(snapshot: dict) -> list[dict]:
                 detail += "，请检查风道和硬盘散热。"
             else:
                 detail += "。"
+            disk_key_id, disk_label = _disk_alert_identity(disk)
             alerts.append({
                 "severity": severity,
-                "title": label + " " + str(disk.get("id")) + " 温度" + verdict,
+                "title": label + " " + disk_label + " 温度" + verdict,
                 "detail": detail,
                 "source": "THERMAL",
-                "key": "thermal:disk:" + str(disk.get("id")),
+                "key": "thermal:disk:" + disk_key_id,
             })
 
     for array in storage.get("mdArrays", []):
@@ -2797,7 +2952,7 @@ def _recovery_confirmed(key: str, snapshot: dict) -> bool:
         if not slow_ok or not meta.get("smartReady", True):
             return False
         disk_id = key[len("smart:disk:"):]
-        disk = next((item for item in (storage.get("disks") or []) if item.get("id") == disk_id), None)
+        disk = _find_disk_by_key(storage.get("disks") or [], disk_id)
         return bool(
             disk
             and not disk.get("standby")
@@ -2837,7 +2992,7 @@ def _recovery_confirmed(key: str, snapshot: dict) -> bool:
         if not slow_ok:
             return False
         disk_id = key[len("thermal:disk:"):]
-        disk = next((item for item in (storage.get("disks") or []) if item.get("id") == disk_id), None)
+        disk = _find_disk_by_key(storage.get("disks") or [], disk_id)
         return bool(disk and disk.get("temperature") is not None)
     if key.startswith("thermal:dimm:"):
         label = key[len("thermal:dimm:"):]
@@ -2959,12 +3114,15 @@ def _format_alert_message(
     mode: str,
     timestamp: float,
     repeat_seconds: int = NOTIFY_REPEAT_SECONDS,
+    removed_lines: list[str] | None = None,
+    identity_lines: list[str] | None = None,
 ) -> str:
     headings = {
         "alert": "【HOMEPORT 异常告警】",
         "update": "【HOMEPORT 告警更新】",
         "reminder": "【HOMEPORT 异常提醒】",
         "recovery": "【HOMEPORT 恢复通知】",
+        "removal": "【HOMEPORT 硬盘移除通知】",
     }
     lines = [headings.get(mode, "【HOMEPORT 异常告警】") + hostname,
              "时间：" + _format_time(timestamp)]
@@ -2988,6 +3146,12 @@ def _format_alert_message(
         for item in ordered(recovered):
             label = "严重" if item.get("severity") == "critical" else "警告"
             lines.append("- [%s] %s" % (label, _plain_text(item.get("title"))))
+    if removed_lines:
+        lines.append("以下硬盘已移除/更换，相关告警已关闭：" if not active else "硬盘已移除/更换：")
+        lines.extend(removed_lines)
+    if identity_lines:
+        lines.append("硬盘标识更新（内部告警不变）：")
+        lines.extend(identity_lines)
     if mode == "reminder":
         hours = repeat_seconds / 3600
         lines.append("异常状态持续，每 %s 小时提醒一次。" % ("%g" % hours))
@@ -3170,64 +3334,6 @@ def _parse_md_expected_env(raw: str | None = None) -> dict[str, int]:
     return expected
 
 
-def _load_md_expected(path: str | Path | None = None) -> dict[str, int]:
-    target = Path(path) if path else _md_expected_state_path()
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        print("[md] expected-member state load failed:", type(exc).__name__, flush=True)
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    values = data.get("expectedMembers")
-    if not isinstance(values, dict):
-        return {}
-    expected: dict[str, int] = {}
-    for name, count in values.items():
-        count = as_int(count)
-        if re.fullmatch(r"[A-Za-z0-9:_.-]{1,128}", str(name)) and count is not None and count > 0:
-            expected[str(name)] = count
-    return expected
-
-
-def _save_md_expected(expected: dict[str, int], path: str | Path | None = None) -> bool:
-    target = Path(path) if path else _md_expected_state_path()
-    payload = json.dumps(
-        {"version": 1, "expectedMembers": expected},
-        ensure_ascii=False,
-        indent=2,
-        sort_keys=True,
-    ).encode("utf-8")
-    temp_name = None
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_name = tempfile.mkstemp(prefix=".md-expected-", dir=str(target.parent))
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temp_name, 0o600)
-        os.replace(temp_name, target)
-        temp_name = None
-        dir_fd = os.open(str(target.parent), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-        return True
-    except OSError as exc:
-        print("[md] expected-member state save failed:", type(exc).__name__, flush=True)
-        return False
-    finally:
-        if temp_name:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
-
-
 def _update_md_expected(
     expected: dict[str, int],
     arrays: list[dict],
@@ -3371,8 +3477,30 @@ def _valid_wecom_webhook(webhook_url: str) -> bool:
     return bool(re.fullmatch(r"key=[A-Za-z0-9_-]+", parsed.query))
 
 
+
+_SHARED_STATE_LOCK = threading.Lock()
+_SHARED_STATE: StateStore | None = None
+_SHARED_STATE_DIR: Path | None = None
+
+
+def shared_state_store() -> StateStore:
+    """The process-wide StateStore; collector and notifier share one lock."""
+    global _SHARED_STATE, _SHARED_STATE_DIR
+    with _SHARED_STATE_LOCK:
+        state_dir = _state_dir_path()
+        if _SHARED_STATE is None or _SHARED_STATE_DIR != state_dir:
+            _SHARED_STATE = StateStore(state_dir, clock=time.time)
+            _SHARED_STATE_DIR = state_dir
+        return _SHARED_STATE
+
+
 class Notifier:
-    """Send warning/critical alert changes and a daily summary to WeCom."""
+    """Send warning/critical alert changes and a daily summary to WeCom.
+
+    Alert bookkeeping (since, lastAlertSent, lastDaily) lives in the shared
+    StateStore; sending happens without holding the store lock, and a
+    successful send commits only the fields it touched.
+    """
 
     def __init__(
         self,
@@ -3386,23 +3514,31 @@ class Notifier:
         self._webhook = str(webhook_url or "").strip()
         if not _valid_wecom_webhook(self._webhook):
             raise ValueError("invalid WeCom webhook URL")
-        self._state_path = Path(state_path) if state_path else _default_state_path()
         self._repeat_seconds = max(1, int(repeat_seconds))
         self._daily_hour = max(0, min(23, int(daily_hour)))
         self._retry_seconds = max(1, int(retry_seconds))
         self._clock = clock or time.time
-        self._state = self._load_state()
+        if state_path is not None:
+            # Back-compat for tests/tools: a dedicated directory gets its
+            # own StateStore instead of the process-wide one.
+            self._store = StateStore(
+                Path(state_path).parent,
+                clock=self._clock,
+                migration_source=_load_legacy_alert_state(),
+            )
+        else:
+            self._store = shared_state_store()
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._stop_event = threading.Event()
         self._pending_snapshot: dict | None = None
+        self._pending_removed: list[dict] = []
         self._alert_retry_after = 0.0
         self._daily_retry_after = 0.0
         self._chunk_lock = threading.Lock()
         self._chunk_progress: dict[str, int] = {}
         self._pending_alert: tuple[str, dict] | None = None
         self._pending_daily: tuple[str, str] | None = None
-        self._save_failed = False
         self._thread = threading.Thread(target=self._run, name="homeport-notify", daemon=True)
 
     def start(self) -> None:
@@ -3415,71 +3551,11 @@ class Notifier:
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
-    def update(self, snapshot: dict) -> None:
+    def update(self, snapshot: dict, removed_disks: list[dict] | None = None) -> None:
         with self._lock:
             self._pending_snapshot = snapshot
+            self._pending_removed = list(removed_disks or [])
         self._event.set()
-
-    def _load_state(self) -> dict:
-        state = {"alerts": {}, "lastAlertSent": None, "lastDaily": None}
-        try:
-            raw = self._state_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except FileNotFoundError:
-            return state
-        except (OSError, ValueError) as exc:
-            print("[notify] state load failed:", type(exc).__name__, flush=True)
-            return state
-        if not isinstance(data, dict):
-            return state
-        alerts = data.get("alerts")
-        if isinstance(alerts, dict):
-            for key, item in alerts.items():
-                if not isinstance(item, dict):
-                    continue
-                severity = str(item.get("severity") or "").lower()
-                title = str(item.get("title") or "").strip()
-                if severity not in NOTIFY_SEVERITIES or not title:
-                    continue
-                state["alerts"][str(key)] = {
-                    "key": str(key),
-                    "severity": severity,
-                    "title": title,
-                    "detail": str(item.get("detail") or "").strip(),
-                    "source": str(item.get("source") or "").strip(),
-                    "since": as_float(item.get("since"), 0) or 0,
-                    "baseTitle": str(item.get("baseTitle") or title).strip(),
-                    "unknown": bool(item.get("unknown")),
-                }
-        last_alert = as_float(data.get("lastAlertSent"))
-        if last_alert is not None:
-            state["lastAlertSent"] = last_alert
-        if isinstance(data.get("lastDaily"), str):
-            state["lastDaily"] = data["lastDaily"]
-        return state
-
-    def _save_state(self) -> None:
-        data = json.dumps(self._state, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-        temp_name = None
-        try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, temp_name = tempfile.mkstemp(prefix=".notify-", dir=str(self._state_path.parent))
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            os.chmod(temp_name, 0o600)
-            os.replace(temp_name, self._state_path)
-            temp_name = None
-            self._save_failed = False
-        except OSError as exc:
-            if not self._save_failed:
-                print("[notify] state save failed:", type(exc).__name__, flush=True)
-                self._save_failed = True
-        finally:
-            if temp_name:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -3490,24 +3566,51 @@ class Notifier:
             with self._lock:
                 snapshot = self._pending_snapshot
                 self._pending_snapshot = None
+                removed_disks = self._pending_removed
+                self._pending_removed = []
             if snapshot is None:
                 continue
             try:
-                self._process(snapshot)
+                self._process(snapshot, removed_disks=removed_disks)
             except Exception as exc:
                 print("[notify] error:", type(exc).__name__, flush=True)
 
-    def _process(self, snapshot: dict) -> None:
+    def _process(self, snapshot: dict, removed_disks: list[dict] | None = None) -> None:
         now = float(self._clock())
         meta = snapshot.get("meta") or {}
         smart_ready = bool(meta.get("smartReady"))
         hostname = str(meta.get("hostname") or socket.gethostname())
         current_all = _notifiable_alerts(snapshot)
-        previous = {
-            key: item for key, item in (self._state.get("alerts") or {}).items()
-            if isinstance(item, dict)
-        }
+        previous = self._store.alerts()
         current_with_since: dict[str, dict] = {}
+        storage = snapshot.get("storage") or {}
+        # D-002: a confirmed disk removal closes its alerts as "removed",
+        # never as a recovery; the notification says so explicitly.
+        removed_ids = {
+            str(item.get("id"))
+            for item in (removed_disks or [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        removed_labels = {
+            str(item.get("id")): str(item.get("displayName") or item.get("id"))
+            for item in (removed_disks or [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        removed_alert_keys: dict[str, dict] = {}
+        if removed_ids:
+            for key, item in previous.items():
+                if not isinstance(item, dict):
+                    continue
+                for prefix in ("smart:disk:", "thermal:disk:"):
+                    if key.startswith(prefix) and key[len(prefix):] in removed_ids:
+                        removed_alert_keys[key] = {
+                            **dict(item),
+                            "title": (item.get("baseTitle") or item.get("title") or "异常")
+                            + "（硬盘已移除/更换，告警关闭）",
+                            "detail": "硬盘 "
+                            + removed_labels.get(key[len(prefix):], key[len(prefix):])
+                            + " 已从物理盘清单中确认移除，相关告警已关闭；这不是恢复通知。",
+                        }
         if not smart_ready:
             # Keep slow-channel alerts exactly as previously seen while the
             # slow collector is still warming; fast alerts keep flowing.
@@ -3534,6 +3637,9 @@ class Notifier:
                 continue
             if _recovery_confirmed(key, snapshot):
                 continue
+            if key in removed_alert_keys:
+                # Confirmed removal: close the alert as removed, not recovered.
+                continue
             held = dict(item)
             if not held.get("unknown"):
                 held["baseTitle"] = str(held.get("title") or "异常").strip()
@@ -3542,22 +3648,65 @@ class Notifier:
                 held["detail"] = "未取得新的正常观测，保留上次告警；请检查采集状态或设备连接。"
             current_with_since[key] = held
 
+        # Confirmed removals close their alerts explicitly; the message says
+        # "removed/replaced", never "recovered".
+        removed_lines: list[str] = []
+        for key in sorted(removed_alert_keys):
+            item = removed_alert_keys[key]
+            label = "严重" if item.get("severity") == "critical" else "警告"
+            removed_lines.append(
+                "- [%s] %s" % (label, _plain_text(item.get("title")))
+            )
+
+        # D-002: a disk with an active alert whose display name switched
+        # (SN -> WWN -> device) gets one "identity updated" notice per
+        # switch, persisted so it is not repeated.  Disks without active
+        # alerts only update their display, no message.
+        identity_switch_lines: list[str] = []
+        with self._store.lock:
+            identity_state = self._store.state.setdefault("identitySwitches", {})
+            for key, item in previous.items():
+                if not isinstance(item, dict) or key not in current_with_since:
+                    continue
+                if not key.startswith(("smart:disk:", "thermal:disk:")):
+                    continue
+                disk_key = key.split(":", 2)[2]
+                disk = _find_disk_by_key(storage.get("disks") or [], disk_key)
+                if disk is None:
+                    continue
+                display = str(disk.get("displayName") or "")
+                if not display:
+                    continue
+                last_display = str((identity_state.get(disk_key) or {}).get("display") or "")
+                if last_display and last_display != display:
+                    identity_switch_lines.append(
+                        "- 硬盘标识已更新：%s → %s（内部告警不变）" % (last_display, display)
+                    )
+                identity_state[disk_key] = {"display": display, "notifiedAt": now}
+            self._store.commit_locked()
+
         def signature(mapping):
             return {
                 key: (item.get("severity"), _alert_signature_title(key, item))
                 for key, item in mapping.items()
             }
 
-        changed = signature(previous) != signature(current_with_since)
-        last_sent = as_float(self._state.get("lastAlertSent"))
+        changed = (
+            signature(previous) != signature(current_with_since)
+            or bool(removed_lines)
+            or bool(identity_switch_lines)
+        )
+        last_sent = as_float(self._store.last_alert_sent())
         mode = None
         if current_with_since:
             if changed or last_sent is None:
                 mode = "update" if previous and changed else "alert"
             elif now - last_sent >= self._repeat_seconds:
                 mode = "reminder"
-        elif previous:
+        elif previous and not removed_lines:
             mode = "recovery"
+        elif removed_lines:
+            mode = "removal"
 
         if mode is not None:
             if now >= self._alert_retry_after:
@@ -3570,31 +3719,33 @@ class Notifier:
                             "title": item.get("baseTitle") or item.get("title"),
                         }
                         for key, item in previous.items()
-                        if key not in current_with_since
+                        if key not in current_with_since and key not in removed_alert_keys
                     ]
                     content = _format_alert_message(
-                        hostname, current_with_since, recovered, mode, now, self._repeat_seconds
+                        hostname, current_with_since, recovered, mode, now, self._repeat_seconds,
+                        removed_lines=removed_lines,
+                        identity_lines=identity_switch_lines,
                     )
                     delivered_alerts = current_with_since
                 if self._send_notification(content):
                     self._pending_alert = None
-                    self._state["alerts"] = delivered_alerts
-                    self._state["lastAlertSent"] = now
+                    self._store.replace_alerts(delivered_alerts, last_alert_sent=now)
                     self._alert_retry_after = 0.0
-                    self._save_state()
                 else:
                     self._pending_alert = (content, delivered_alerts)
                     self._alert_retry_after = now + self._retry_seconds
         else:
             # Keep the latest alert text for the next reminder or recovery.
             self._pending_alert = None
-            self._state["alerts"] = current_with_since
+            with self._store.lock:
+                self._store.state["alerts"] = current_with_since
+                self._store.commit_locked()
 
         local = time.localtime(now)
         today = time.strftime("%Y-%m-%d", local)
         if (
             local.tm_hour >= self._daily_hour
-            and self._state.get("lastDaily") != today
+            and self._store.last_daily() != today
             and now >= self._daily_retry_after
         ):
             if self._pending_daily is not None and self._pending_daily[1] == today:
@@ -3603,9 +3754,10 @@ class Notifier:
                 content = _format_daily_status(snapshot, now, current_with_since)
             if self._send_notification(content):
                 self._pending_daily = None
-                self._state["lastDaily"] = today
+                with self._store.lock:
+                    self._store.state["lastDaily"] = today
+                    self._store.commit_locked()
                 self._daily_retry_after = 0.0
-                self._save_state()
             else:
                 self._pending_daily = (content, today)
                 self._daily_retry_after = now + self._retry_seconds
@@ -4073,7 +4225,10 @@ class Collector:
         self._fast: dict | None = None
         self._fast_ms = 0
         self.slow_budget = max(6.0, min(25.0, self.smart_interval * 0.6))
-        self._md_expected = _load_md_expected()
+        # D-002: the shared StateStore owns disk identities, alert
+        # bookkeeping and the automatic md member baseline in one file.
+        self._state = shared_state_store()
+        self._md_expected = self._state.md_expected()
         self._md_expected_overrides = _parse_md_expected_env()
         self._notifier: Notifier | None = None
         webhook_url = _resolve_wecom_webhook()
@@ -4111,6 +4266,7 @@ class Collector:
         collector_ms: int,
         slow_ms: int | None = None,
         fast_at: float | None = None,
+        removed_disks: list[dict] | None = None,
     ) -> None:
         with self._publish_lock:
             with self._history_lock:
@@ -4130,7 +4286,9 @@ class Collector:
                 slow.get("mdArrays") or [],
                 md_roles if isinstance(md_roles, dict) else {},
             ):
-                _save_md_expected(self._md_expected)
+                with self._state.lock:
+                    self._state.state["mdExpected"] = dict(self._md_expected)
+                    self._state.commit_locked()
             snapshot = build_snapshot(
                 fast,
                 slow,
@@ -4145,7 +4303,7 @@ class Collector:
                 self._snapshot = snapshot
             self._fast_ready.set()
             if self._notifier is not None:
-                self._notifier.update(snapshot)
+                self._notifier.update(snapshot, removed_disks=removed_disks)
 
     @staticmethod
     def _merge_slow(slow: dict, fast: dict) -> dict:
@@ -4298,6 +4456,37 @@ class Collector:
         collect_memory_hardware(memory)
         identity["memory"] = memory
         ups = collect_ups()
+        # D-002: attach persistent internal IDs and stable display names.
+        disk_ids = self._apply_disk_identities(disks)
+        display_names = compute_display_names(disks)
+        for disk in disks:
+            name = str(disk.get("id") or "")
+            info = disk_ids.get(name) or {}
+            disk["diskId"] = info.get("id")
+            disk["identityStable"] = bool(info.get("id")) and not info.get("unstable")
+            disk["displayName"] = display_names.get(name) or name
+        # D-002 scan result: only a completed disk list counts as a valid
+        # sweep; SMART availability is recorded per disk, never fails the
+        # whole round (a standby disk must not block removal confirmations).
+        scan_id = self._next_scan_id()
+        list_ok = disks is not None
+        smart_sweep_ok = any(
+            disk.get("smartAvailable") is not False or disk.get("standby")
+            for disk in disks
+        ) if disks else False
+        disk_scan = {
+            "scanId": scan_id,
+            "completedAt": iso_now(),
+            "listOk": list_ok,
+            "smartSweepOk": smart_sweep_ok,
+            "error": None,
+            "diskCount": len(disks or []),
+            "unidentified": [
+                str(disk.get("id"))
+                for disk in disks
+                if not (disk.get("diskId") and disk.get("identityStable"))
+            ],
+        }
         return {
             "pools": pools,
             "disks": disks,
@@ -4309,17 +4498,100 @@ class Collector:
             "zfsMembers": zfs_members,
             "zfsDatasetUsage": zfs_dataset_usage,
             "completed": True,
+            "diskScan": disk_scan,
         }
+
+    def _next_scan_id(self) -> int:
+        with self._state.lock:
+            current = as_int(self._state.state.get("lastScanId")) or 0
+            next_id = current + 1
+            self._state.state["lastScanId"] = next_id
+            return next_id
+
+    def _apply_disk_identities(self, disks: list[dict]) -> dict[str, dict]:
+        """Match present disks to stored identities and record new ones."""
+        with self._state.lock:
+            known = self._state.state.get("disks") or {}
+            assignments = compute_disk_ids(disks, known, now=time.time())
+            for name, info in assignments.items():
+                disk = next((item for item in disks if str(item.get("id")) == name), None)
+                if disk is None:
+                    continue
+                record = dict(known.get(info["id"]) or {})
+                record.update({
+                    "id": info["id"],
+                    "serial": str(disk.get("serial") or "").strip(),
+                    "wwn": str(disk.get("wwn") or "").strip(),
+                    "model": str(disk.get("model") or "").strip(),
+                    "sizeBytes": as_int(disk.get("sizeBytes")),
+                    "lastSeenAt": iso_now(),
+                    "firstSeenAt": record.get("firstSeenAt") or iso_now(),
+                })
+                known[info["id"]] = record
+            self._state.state["disks"] = known
+            self._state.commit_locked()
+            return assignments
+
+    def _track_disk_presence(self, disks: list[dict], scan: dict) -> list[dict]:
+        """Apply the presence/removal state machine after one slow pass.
+
+        Only successful scans advance the removal counter.  A disk still on
+        the list resets its counter; a missing disk adds one and is only
+        confirmed removed after three consecutive successful absences.  Any
+        unidentifiable disk present blocks confirmation for everyone, since
+        the missing disk could still be there with unreadable identifiers.
+        """
+        removed: list[dict] = []
+        with self._state.lock:
+            stored = self._state.state.get("disks") or {}
+            present_ids = {
+                str(disk.get("diskId"))
+                for disk in disks
+                if disk.get("diskId")
+            }
+            unidentified = bool(scan.get("unidentified")) or not scan.get("listOk")
+            for disk_id, record in list(stored.items()):
+                if not isinstance(record, dict):
+                    continue
+                if disk_id in present_ids:
+                    record["missingSuccessfulScans"] = 0
+                    record["present"] = True
+                    record["lastSeenAt"] = scan.get("completedAt")
+                    continue
+                if unidentified:
+                    # Cannot confirm removal while any disk is unidentifiable.
+                    continue
+                count = as_int(record.get("missingSuccessfulScans")) or 0
+                count += 1
+                record["missingSuccessfulScans"] = count
+                record["present"] = False
+                if count >= MISSING_SCAN_CONFIRMATIONS and not record.get("removed"):
+                    record["removed"] = True
+                    record["removedAt"] = scan.get("completedAt")
+                    removed.append({
+                        "id": disk_id,
+                        "serial": str(record.get("serial") or "").strip(),
+                        "wwn": str(record.get("wwn") or "").strip(),
+                        "model": str(record.get("model") or "").strip(),
+                        "displayName": _disk_display_from_record(record),
+                    })
+            self._state.state["disks"] = stored
+            self._state.commit_locked()
+        return removed
 
     def _slow_worker(self, fast: dict) -> None:
         """Collect SMART/ZFS/services in the background so fast snapshots keep flowing."""
         started = time.monotonic()
         slow = None
+        removed_disks: list[dict] = []
         try:
             with self._slow_lock:
                 previous_disks = list(self._slow.get("disks") or [])
             slow = self._collect_slow(fast, previous_disks)
             duration = int((time.monotonic() - started) * 1000)
+            scan = slow.get("diskScan") or {}
+            if scan.get("listOk"):
+                removed_disks = self._track_disk_presence(slow.get("disks") or [], scan)
             with self._slow_lock:
                 self._slow = slow
                 self._slow_attempt_at = time.time()
@@ -4349,6 +4621,7 @@ class Collector:
                     latest_ms,
                     slow_ms=duration,
                     fast_at=latest_fast_at,
+                    removed_disks=removed_disks,
                 )
             except Exception as exc:
                 print("[collector] publish error:", exc, flush=True)
@@ -4698,6 +4971,425 @@ class MonitorHTTPServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 
 
+def _legacy_state_dir() -> Path:
+    return _state_dir_path() / LEGACY_STATE_DIRNAME
+
+
+def _load_legacy_alert_state() -> dict:
+    """Read the pre-v2 notify-state.json used for migration only."""
+    path = _default_state_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    alerts = data.get("alerts")
+    if not isinstance(alerts, dict):
+        return {}
+    return {
+        str(key): dict(item)
+        for key, item in alerts.items()
+        if isinstance(item, dict)
+    }
+
+
+def _load_legacy_md_expected() -> dict:
+    """Read the pre-v2 md-expected.json baseline for migration only."""
+    path = _md_expected_state_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    values = data.get("expectedMembers")
+    if not isinstance(values, dict):
+        return {}
+    expected: dict[str, int] = {}
+    for name, count in values.items():
+        count = as_int(count)
+        if re.fullmatch(r"[A-Za-z0-9:_.-]{1,128}", str(name)) and count is not None and count > 0:
+            expected[str(name)] = count
+    return expected
+
+
+def _archive_legacy_state_files() -> None:
+    """Move migrated v1 state files into legacy-v1/ (never read again)."""
+    legacy = _legacy_state_dir()
+    try:
+        legacy.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print("[state] legacy archive dir failed:", type(exc).__name__, flush=True)
+        return
+    for name in ("notify-state.json", "md-expected.json"):
+        source = _state_dir_path() / name
+        try:
+            os.replace(source, legacy / name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print("[state] legacy archive failed for", name, ":", type(exc).__name__, flush=True)
+
+
+def _migrate_legacy_state(
+    state: dict,
+    snapshots: list[dict],
+) -> dict:
+    """Migrate old alerts and md baseline into the v2 state.
+
+    Alert keys keep their legacy device names so existing alerts stay
+    deduplicated; they stay unresolved (unknown) until a later successful
+    scan maps them onto a stable disk ID.  ``pendingMigrations`` is the list
+    of unresolved legacy keys; it is dropped once every key is resolved.
+    """
+    result = {"alerts": {}, "migrated": False, "unresolved": []}
+    legacy_alerts = state.get("legacyAlerts") or {}
+    alerts = state.get("alerts") or {}
+    migrated_any = False
+    for key, item in legacy_alerts.items():
+        if not isinstance(item, dict):
+            continue
+        key = str(key)
+        if key in alerts:
+            continue
+        if not key.startswith(SLOW_ALERT_PREFIXES) or key in GENERIC_ALERT_KEYS:
+            continue
+        entry = {
+            "key": key,
+            "severity": str(item.get("severity") or "warning").lower(),
+            "title": str(item.get("title") or "异常"),
+            "detail": str(item.get("detail") or ""),
+            "source": str(item.get("source") or ""),
+            "since": as_float(item.get("since")) or None,
+            "baseTitle": str(item.get("baseTitle") or item.get("title") or "异常"),
+            "unknown": True,
+            "legacy": True,
+        }
+        alerts[key] = entry
+        migrated_any = True
+    state["alerts"] = alerts
+    state["migrated"] = migrated_any
+    legacy_md = state.get("legacyMdExpected") or {}
+    md = state.get("mdExpected") or {}
+    for name, count in legacy_md.items():
+        count = as_int(count)
+        if MD_ID_RE.fullmatch(str(name)) is None or count is None or count <= 0:
+            continue
+        if str(name) not in md:
+            md[str(name)] = count
+    state["mdExpected"] = md
+    result["alerts"] = dict(alerts)
+    result["mdExpected"] = dict(md)
+    result["unresolved"] = sorted(alerts.keys())
+    return result
+
+
+def _list_legacy_alerts() -> list[dict]:
+    """Read-only view of old-format alerts still awaiting migration."""
+    entries = []
+    for path in (_default_state_path(), _state_dir_path() / "state.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        legacy = data.get("legacyAlerts") or {}
+        alerts = data.get("alerts") or {}
+        for key, item in (legacy.items() if isinstance(legacy, dict) else []):
+            if not isinstance(item, dict):
+                continue
+            entries.append({
+                "key": str(key),
+                "severity": str(item.get("severity") or ""),
+                "title": str(item.get("title") or ""),
+                "unknown": bool(key in (alerts or {}) and isinstance(alerts.get(key), dict) and alerts[key].get("unknown")),
+                "source": "legacy" if not (alerts or {}).get(key) else "v2-unresolved",
+            })
+        if entries:
+            break
+    return entries
+
+
+def _drop_legacy_alert(key: str, state_dir: str | Path | None = None) -> bool:
+    """Remove one unresolved legacy alert; never touches disk identities."""
+    directory = Path(state_dir) if state_dir else _state_dir_path()
+    path = directory / "state.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("[state] cannot read", path, flush=True)
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("alerts"), dict):
+        return False
+    removed = data["alerts"].pop(key, None)
+    if removed is None:
+        return False
+    store = StateStore(directory, clock=time.time)
+    store.replace_snapshot(data)
+    store.commit()
+    return True
+
+
+class StateStore:
+    """D-002 single state file: versioned snapshot with backup rotation.
+
+    Layout: ``state.json`` (primary) + ``state.json.bak`` (previous
+    generation).  Every write follows the same order: render the new
+    snapshot, fsync it, validate the current primary, promote it to the
+    backup, fsync, then atomically replace the primary.  A failed backup
+    rotation aborts the commit; a corrupt primary never overwrites a
+    healthy backup.  Both files invalid means the state is lost (the
+    process starts fresh, it never invents identities).
+    """
+
+    def __init__(
+        self,
+        state_dir: str | Path,
+        *,
+        clock=time.time,
+        migration_source: Path | None = None,
+    ) -> None:
+        self.dir = Path(state_dir)
+        self.primary = self.dir / "state.json"
+        self.backup = self.dir / "state.json.bak"
+        self._clock = clock or time.time
+        self.lock = threading.Lock()
+        self._save_failed = False
+        self._migration_source = migration_source
+        self.state = self._empty_state()
+        self._load()
+
+    def _empty_state(self) -> dict:
+        return {
+            "version": STATE_SCHEMA_VERSION,
+            "generation": 0,
+            "disks": {},
+            "alerts": {},
+            "mdExpected": {},
+            "lastScanId": None,
+            "lastDaily": None,
+            "lastAlertSent": None,
+            "pendingMigrations": [],
+        }
+
+    # -- validation -------------------------------------------------------
+
+    @staticmethod
+    def _valid_snapshot(payload) -> bool:
+        return isinstance(payload, dict) and payload.get("version") == STATE_SCHEMA_VERSION and isinstance(payload.get("disks"), dict)
+
+    def _read_snapshot(self, path: Path):
+        try:
+            raw = path.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if self._valid_snapshot(data) else None
+
+    def _load(self) -> None:
+        primary = self._read_snapshot(self.primary)
+        backup = self._read_snapshot(self.backup)
+        chosen = None
+        if primary and backup:
+            chosen = primary if as_int(primary.get("generation")) or 0 >= as_int(backup.get("generation")) or 0 else backup
+        elif primary:
+            chosen = primary
+        elif backup:
+            chosen = backup
+        if chosen is None:
+            # State lost (or first run): start empty, never inherit by name.
+            self.state = self._empty_state()
+            self._ensure_migration()
+            return
+        self.state = self._empty_state()
+        self.state.update({key: chosen.get(key) for key in self.state if key in chosen})
+        self.state["generation"] = max(
+            as_int(chosen.get("generation")) or 0,
+            as_int(backup.get("generation")) or 0 if backup else 0,
+        )
+        self._ensure_migration()
+
+    def _ensure_migration(self) -> None:
+        """Migrate v1 files on the first successful run; archive afterwards.
+
+        The migration source is read before this store touches anything:
+        the old ``notify-state.json`` and ``md-expected.json`` are loaded,
+        converted into the v2 shape and archived into ``legacy-v1/`` so
+        they are never read again.
+        """
+        if self._migration_source is None and self.primary.exists():
+            return
+        legacy_md = _load_legacy_md_expected()
+        if self._migration_source is not None:
+            legacy_alerts = self._migration_source or {}
+        else:
+            legacy_alerts = _load_legacy_alert_state()
+        if not legacy_alerts and not legacy_md:
+            # Nothing to migrate; the v1 files are gone or absent.
+            if (self._migration_source is not None) or _default_state_path().exists():
+                _archive_legacy_state_files()
+            return
+        result = _migrate_legacy_state(
+            {"legacyAlerts": legacy_alerts, "legacyMdExpected": legacy_md},
+            [],
+        )
+        alerts = result["alerts"]
+        state = self._empty_state()
+        state["alerts"] = alerts
+        state["mdExpected"] = result.get("mdExpected") or {}
+        state["pendingMigrations"] = result["unresolved"]
+        self.state = state
+        if not self.primary.exists():
+            self.commit()
+        _archive_legacy_state_files()
+
+    # -- access -----------------------------------------------------------
+
+    def get(self) -> dict:
+        with self.lock:
+            return json.loads(json.dumps(self.state))
+
+    def alerts(self) -> dict:
+        with self.lock:
+            return {
+                key: dict(item)
+                for key, item in (self.state.get("alerts") or {}).items()
+                if isinstance(item, dict)
+            }
+
+    def md_expected(self) -> dict:
+        with self.lock:
+            return dict(self.state.get("mdExpected") or {})
+
+    def disk(self, disk_id: str) -> dict | None:
+        with self.lock:
+            item = (self.state.get("disks") or {}).get(disk_id)
+            return dict(item) if isinstance(item, dict) else None
+
+    def last_scan_id(self):
+        with self.lock:
+            return self.state.get("lastScanId")
+
+    def replace_snapshot(self, snapshot: dict) -> None:
+        """Replace the in-memory state (admin tooling path)."""
+        with self.lock:
+            self.state = snapshot
+
+    def last_alert_sent(self):
+        with self.lock:
+            return self.state.get("lastAlertSent")
+
+    def set_last_alert_sent(self, value) -> None:
+        with self.lock:
+            self.state["lastAlertSent"] = value
+
+    def last_daily(self) -> str | None:
+        with self.lock:
+            return self.state.get("lastDaily")
+
+    def set_last_daily(self, value: str | None) -> None:
+        with self.lock:
+            self.state["lastDaily"] = value
+
+    def pending_migrations(self) -> list:
+        with self.lock:
+            return list(self.state.get("pendingMigrations") or [])
+
+    def set_pending_migrations(self, keys: list) -> None:
+        with self.lock:
+            self.state["pendingMigrations"] = list(keys)
+
+    # -- commit -----------------------------------------------------------
+
+    def commit(self) -> bool:
+        with self.lock:
+            return self.commit_locked()
+
+    def commit_locked(self) -> bool:
+        """Commit while the lock is already held."""
+        generation = as_int(self.state.get("generation")) or 0
+        self.state["generation"] = generation + 1
+        self.state["updatedAt"] = iso_at(self._clock())
+        payload = json.dumps(
+            self.state,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        try:
+            self._write_committed(payload)
+            self._save_failed = False
+            return True
+        except OSError as exc:
+            if not self._save_failed:
+                print("[state] commit failed:", type(exc).__name__, flush=True)
+            self._save_failed = True
+            self.state["generation"] = generation
+            return False
+
+    def replace_alerts(self, alerts: dict, last_alert_sent=None, last_daily=None) -> bool:
+        """Atomically replace alert bookkeeping and commit."""
+        with self.lock:
+            self.state["alerts"] = alerts
+            if last_alert_sent is not None:
+                self.state["lastAlertSent"] = last_alert_sent
+            if last_daily is not None:
+                self.state["lastDaily"] = last_daily
+            return self.commit_locked()
+
+    def _write_committed(self, payload: bytes) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        temp_name = None
+        try:
+            fd, temp_name = tempfile.mkstemp(prefix=".state-", dir=str(self.dir))
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp_name, 0o600)
+            current = self._read_snapshot(self.primary)
+            if current is not None:
+                # Rotate the current primary into the backup before touching
+                # it; a failed rotation must not replace the primary.
+                bak_temp = None
+                try:
+                    bak_fd, bak_temp = tempfile.mkstemp(prefix=".state-bak-", dir=str(self.dir))
+                    with os.fdopen(bak_fd, "wb") as handle:
+                        handle.write(
+                            json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                        )
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(bak_temp, 0o600)
+                    os.replace(bak_temp, self.backup)
+                    bak_temp = None
+                    self._fsync_dir()
+                finally:
+                    if bak_temp:
+                        try:
+                            os.unlink(bak_temp)
+                        except OSError:
+                            pass
+            os.replace(temp_name, self.primary)
+            temp_name = None
+            self._fsync_dir()
+        finally:
+            if temp_name:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+
+    def _fsync_dir(self) -> None:
+        dir_fd = os.open(str(self.dir), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
 def format_md_list(arrays: list[dict], usage: dict) -> str:
     """Format all md arrays and identify the array carrying the root filesystem."""
     md_roles = usage.get("mdRoles") if isinstance(usage, dict) else {}
@@ -4754,12 +5446,45 @@ def main() -> None:
     )
     parser.add_argument("--test-notify", action="store_true", help="send a WeCom test message and exit")
     parser.add_argument("--md-list", action="store_true", help="list all md arrays and identify the system array")
+    parser.add_argument(
+        "--legacy-alerts",
+        action="store_true",
+        help="list old-format alerts still awaiting migration (read-only)",
+    )
+    parser.add_argument(
+        "--drop-legacy-alert",
+        metavar="KEY",
+        help="remove one unresolved legacy alert by exact key (no identity changes)",
+    )
     args = parser.parse_args()
 
     if args.md_list:
         usage = storage_scan.scan_local_storage()
         print(format_md_list(collect_mdraid(), usage))
         raise SystemExit(0)
+
+    if args.legacy_alerts:
+        entries = _list_legacy_alerts()
+        if not entries:
+            print("没有待迁移的旧格式告警。")
+            raise SystemExit(0)
+        print("待确认的旧告警（%d 条）：" % len(entries))
+        for item in entries:
+            marker = "未解析" if item.get("unknown") else "旧文件"
+            print(
+                "  [%s] %s  %s  %s"
+                % (marker, item.get("key"), item.get("severity") or "?", item.get("title") or "")
+            )
+        print("用 --drop-legacy-alert <key> 精确删除单条；不会创建磁盘身份或绑定盘符。")
+        raise SystemExit(0)
+
+    if args.drop_legacy_alert:
+        key = str(args.drop_legacy_alert).strip()
+        if _drop_legacy_alert(key):
+            print("已删除旧告警：", key)
+            raise SystemExit(0)
+        print("未找到该旧告警 key：", key)
+        raise SystemExit(1)
 
     if args.test_notify:
         webhook = _resolve_wecom_webhook()
