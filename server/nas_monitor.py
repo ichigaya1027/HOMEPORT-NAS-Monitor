@@ -1725,7 +1725,10 @@ def compute_disk_ids(
                     matched = True
         if matched_id is None:
             matched_id = "disk-" + uuid.uuid4().hex[:12]
-        unstable = not (matched and (wwn or serial))
+        # A disk is stable when it has at least one unique strong identifier
+        # (serial or WWN); "matched" only says whether an existing record
+        # was reused, which is irrelevant for first-time identification.
+        unstable = not (serial or wwn)
         result[name] = {
             "id": matched_id,
             "matched": matched,

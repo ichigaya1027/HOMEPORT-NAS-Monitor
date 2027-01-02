@@ -2910,6 +2910,14 @@ class DiskIdentityTests(unittest.TestCase):
         ids = nas_monitor.compute_disk_ids(disks, {})
         self.assertTrue(ids["sda"]["unstable"])
 
+    def test_first_identification_with_unique_ids_is_stable(self):
+        # A brand-new disk with a unique serial/WWN is stable immediately;
+        # "matched" only means an existing record was reused.
+        disks = [self._disk("sda", serial="SER-A", wwn="W1")]
+        ids = nas_monitor.compute_disk_ids(disks, {})
+        self.assertFalse(ids["sda"]["unstable"])
+        self.assertFalse(ids["sda"]["matched"])
+
 
 class DiskRemovalStateTests(unittest.TestCase):
     """D-002: presence/removal state machine with 3-scan confirmation."""
