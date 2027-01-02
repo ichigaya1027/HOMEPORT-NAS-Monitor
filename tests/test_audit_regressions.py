@@ -2080,7 +2080,7 @@ class SlowCollectionIsolationTests(unittest.TestCase):
 
         with (
             mock.patch.object(nas_monitor, "enrich_pools", side_effect=fake_enrich),
-            mock.patch.object(nas_monitor, "collect_disks", return_value=[]),
+            mock.patch.object(nas_monitor, "collect_disks", return_value=([], True, "")),
             mock.patch.object(nas_monitor, "collect_services", return_value=[]),
             mock.patch.object(nas_monitor, "collect_mdraid", return_value=[]),
             mock.patch.object(nas_monitor, "collect_docker", return_value={}),
@@ -2339,7 +2339,8 @@ class StandbyDiskCacheTests(unittest.TestCase):
             ),
             mock.patch.object(nas_monitor, "read_smart", return_value={"standby": True}),
         ):
-            return nas_monitor.collect_disks({}, previous_disks=previous, budget_seconds=5)
+            disks, _list_ok, _error = nas_monitor.collect_disks({}, previous_disks=previous, budget_seconds=5)
+            return disks
 
     def test_standby_cache_matches_by_serial_after_device_rename(self):
         previous = [
@@ -2420,7 +2421,7 @@ class StandbyDiskCacheTests(unittest.TestCase):
             ),
             mock.patch.object(nas_monitor, "read_smart", side_effect=fake_read_smart),
         ):
-            result = nas_monitor.collect_disks({}, previous_disks=previous, budget_seconds=5)
+            result, _list_ok, _error = nas_monitor.collect_disks({}, previous_disks=previous, budget_seconds=5)
         by_id = {disk["id"]: disk for disk in result}
         self.assertEqual(by_id["sda"]["spareDelta"], -1)
         self.assertEqual(by_id["sdb"]["spareDelta"], 0)
@@ -2945,14 +2946,14 @@ class DiskRemovalStateTests(unittest.TestCase):
                 "disk-0123456789ab": {"id": "disk-0123456789ab", "serial": "S1", "wwn": "W1", "present": True},
             }
             # First absence: counter 1, not confirmed.
-            removed = collector._track_disk_presence([], self._scan([]))
+            removed, _committed = collector._apply_disk_scan([], self._scan([]))
             self.assertEqual(removed, [])
             self.assertEqual(collector._state.state["disks"]["disk-0123456789ab"]["missingSuccessfulScans"], 1)
             # Second absence: counter 2.
-            collector._track_disk_presence([], self._scan([]))
+            collector._apply_disk_scan([], self._scan([]))
             self.assertEqual(collector._state.state["disks"]["disk-0123456789ab"]["missingSuccessfulScans"], 2)
             # Third absence: confirmed.
-            removed = collector._track_disk_presence([], self._scan([]))
+            removed, _committed = collector._apply_disk_scan([], self._scan([]))
             self.assertEqual(len(removed), 1)
             self.assertEqual(removed[0]["id"], "disk-0123456789ab")
             self.assertTrue(collector._state.state["disks"]["disk-0123456789ab"]["removed"])
@@ -2963,11 +2964,11 @@ class DiskRemovalStateTests(unittest.TestCase):
             collector._state.state["disks"] = {
                 "disk-0123456789ab": {"id": "disk-0123456789ab", "serial": "S1", "wwn": "W1", "present": True},
             }
-            collector._track_disk_presence([], self._scan([]))
-            collector._track_disk_presence([], self._scan([]))
-            # Disk comes back before confirmation.
-            collector._track_disk_presence(
-                [{"id": "sda", "diskId": "disk-0123456789ab"}], self._scan(["disk-0123456789ab"])
+            collector._apply_disk_scan([], self._scan([]))
+            collector._apply_disk_scan([], self._scan([]))
+            # Disk comes back before confirmation, with its identifiers.
+            collector._apply_disk_scan(
+                [{"id": "sda", "serial": "S1", "wwn": "W1"}], self._scan([])
             )
             self.assertEqual(collector._state.state["disks"]["disk-0123456789ab"]["missingSuccessfulScans"], 0)
             self.assertFalse(collector._state.state["disks"]["disk-0123456789ab"].get("removed"))
@@ -2981,7 +2982,7 @@ class DiskRemovalStateTests(unittest.TestCase):
             # An unidentified disk is present, so we cannot confirm the
             # missing one was really removed.
             scan = self._scan(["disk-0123456789cd"], unidentified=["sdb"])
-            collector._track_disk_presence(
+            collector._apply_disk_scan(
                 [{"id": "sdb", "diskId": "disk-0123456789cd"}], scan
             )
             self.assertIn("missingSuccessfulScans", collector._state.state["disks"]["disk-0123456789ab"]) if False else self.assertTrue(collector._state.state["disks"]["disk-0123456789ab"].get("missingSuccessfulScans", 0) == 0)
@@ -2993,7 +2994,7 @@ class DiskRemovalStateTests(unittest.TestCase):
                 "disk-0123456789ab": {"id": "disk-0123456789ab", "serial": "S1", "wwn": "W1", "present": True},
             }
             scan = self._scan([], list_ok=False)
-            collector._track_disk_presence([], scan)
+            collector._apply_disk_scan([], scan)
             self.assertIn("missingSuccessfulScans", collector._state.state["disks"]["disk-0123456789ab"]) if False else self.assertTrue(collector._state.state["disks"]["disk-0123456789ab"].get("missingSuccessfulScans", 0) == 0)
 
 
@@ -3405,8 +3406,10 @@ class StateStoreFaultInjectionTests(unittest.TestCase):
                 "diskCount": 1,
                 "unidentified": [],
             }
-            removed = collector._track_disk_presence(
-                [{"id": "sdb", "diskId": "disk-0123456789cd"}], scan
+            # A stable, identified disk is present (new identity, since the
+            # old generation holding disk-0123456789cd was lost).
+            removed, _committed = collector._apply_disk_scan(
+                [{"id": "sdb", "serial": "S2", "wwn": "W2"}], scan
             )
             # The absent old disk is only counted, not yet confirmed.
             self.assertEqual(removed, [])
@@ -3414,9 +3417,13 @@ class StateStoreFaultInjectionTests(unittest.TestCase):
                 reloaded.state["disks"]["disk-0123456789ab"].get("missingSuccessfulScans"), 1
             )
             self.assertFalse(reloaded.state["disks"]["disk-0123456789ab"].get("removed"))
-            # The present disk was only in the lost generation; it is not
-            # in the fallback snapshot, so it must be treated as new.
+            # The new disk got a fresh identity; the lost-generation ID is
+            # not resurrected.
             self.assertNotIn("disk-0123456789cd", reloaded.state["disks"])
+            self.assertTrue(any(
+                record.get("serial") == "S2"
+                for record in reloaded.state["disks"].values()
+            ))
 
     def test_generation_never_goes_backwards_after_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3432,3 +3439,282 @@ class StateStoreFaultInjectionTests(unittest.TestCase):
             self.assertGreater(reloaded.state["generation"], 1)
             again = self._store(directory)
             self.assertGreaterEqual(again.state["generation"], reloaded.state["generation"])
+
+
+class AuditAcceptanceTests(unittest.TestCase):
+    """2027-01-02 audit acceptance: the seven required scenarios."""
+
+    def test_lsblk_failure_does_not_remove_any_disk(self):
+        # lsblk missing / non-zero / empty / invalid JSON three times in a
+        # row must never confirm a removal or close any alert.
+        with tempfile.TemporaryDirectory() as directory:
+            collector = object.__new__(nas_monitor.Collector)
+            collector._state = nas_monitor.StateStore(directory)
+            collector._state.state["disks"] = {
+                "disk-0123456789ab": {"id": "disk-0123456789ab", "serial": "S1", "wwn": "W1", "present": True},
+            }
+            for _ in range(3):
+                scan = {"scanId": None, "completedAt": "x", "listOk": False, "smartSweepOk": False,
+                        "error": "lsblk 失败", "diskCount": 0, "unidentified": []}
+                removed, _committed = collector._apply_disk_scan([], scan)
+                self.assertEqual(removed, [])
+                record = collector._state.state["disks"]["disk-0123456789ab"]
+                self.assertNotIn("missingSuccessfulScans", record)
+                self.assertFalse(record.get("removed"))
+
+    def test_collect_disks_reports_list_failure_explicitly(self):
+        # The new signature must distinguish "no disks" from "list failed".
+        with mock.patch.object(nas_monitor, "command_path", return_value="/usr/bin/lsblk"), \
+                mock.patch.object(nas_monitor, "run", return_value=(1, "", "boom")):
+            disks, list_ok, error = nas_monitor.collect_disks({})
+        self.assertEqual(disks, [])
+        self.assertFalse(list_ok)
+        self.assertIn("boom", error)
+        with mock.patch.object(nas_monitor, "command_path", return_value="/usr/bin/lsblk"), \
+                mock.patch.object(nas_monitor, "run", return_value=(0, "{broken", "")):
+            disks, list_ok, error = nas_monitor.collect_disks({})
+        self.assertFalse(list_ok)
+        self.assertIn("JSON", error)
+
+    def test_backup_with_higher_generation_wins(self):
+        # primary gen=1, backup gen=5, both valid: the backup must load.
+        with tempfile.TemporaryDirectory() as directory:
+            store = nas_monitor.StateStore(directory)
+            with store.lock:
+                store.state["disks"]["old"] = {"id": "old", "serial": "S0"}
+            store.commit()  # gen 1
+            with store.lock:
+                store.state["disks"]["new"] = {"id": "new", "serial": "S9"}
+            store.commit()  # gen 2 -> backup holds gen 1
+            # Hand-craft: primary gen=1, backup gen=5 (simulating an old
+            # backup from a future generation) is not reachable through the
+            # normal writer; instead verify the comparison logic directly.
+            primary = {"version": 2, "generation": 1, "disks": {"p": {"id": "p"}}, "alerts": {},
+                       "mdExpected": {}, "lastScanId": None, "lastDaily": None, "lastAlertSent": None,
+                       "pendingMigrations": [], "identitySwitches": {}}
+            backup = {"version": 2, "generation": 5, "disks": {"b": {"id": "b"}}, "alerts": {},
+                      "mdExpected": {}, "lastScanId": None, "lastDaily": None, "lastAlertSent": None,
+                      "pendingMigrations": [], "identitySwitches": {}}
+            for snapshot in (primary, backup):
+                snapshot.pop("checksum", None)
+                body = json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+                snapshot["checksum"] = nas_monitor.StateStore._snapshot_checksum(body)
+            (Path(directory) / "state.json").write_text(json.dumps(primary), encoding="utf-8")
+            (Path(directory) / "state.json.bak").write_text(json.dumps(backup), encoding="utf-8")
+            reloaded = nas_monitor.StateStore(directory)
+            self.assertIn("b", reloaded.state["disks"])
+            self.assertNotIn("p", reloaded.state["disks"])
+
+    def test_duplicate_serial_without_wwn_is_unstable_and_not_persisted(self):
+        disks = [
+            {"id": "sda", "serial": "DUP", "wwn": ""},
+            {"id": "sdb", "serial": "DUP", "wwn": ""},
+        ]
+        ids = nas_monitor.compute_disk_ids(disks, {})
+        self.assertTrue(ids["sda"]["unstable"])
+        self.assertTrue(ids["sdb"]["unstable"])
+        with tempfile.TemporaryDirectory() as directory:
+            collector = object.__new__(nas_monitor.Collector)
+            collector._state = nas_monitor.StateStore(directory)
+            scan = {"scanId": None, "completedAt": "x", "listOk": True, "smartSweepOk": True,
+                    "error": None, "diskCount": 2, "unidentified": []}
+            collector._apply_disk_scan(disks, scan)
+            # No long-term identity was persisted for the duplicated pair.
+            self.assertEqual(collector._state.state["disks"], {})
+            self.assertEqual(sorted(scan["unidentified"]), ["sda", "sdb"])
+            # ... and their presence blocks removal confirmation.
+            collector._state.state["disks"] = {
+                "disk-0123456789ab": {"id": "disk-0123456789ab", "serial": "S1", "wwn": "W1", "present": True},
+            }
+            scan2 = {"scanId": None, "completedAt": "y", "listOk": True, "smartSweepOk": True,
+                     "error": None, "diskCount": 2, "unidentified": []}
+            collector._apply_disk_scan(disks, scan2)
+            record = collector._state.state["disks"]["disk-0123456789ab"]
+            self.assertNotIn("missingSuccessfulScans", record)
+
+    def test_removed_notice_survives_interleaved_fast_publishes(self):
+        clock = [datetime(2027, 1, 1, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123",
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            notifier._send_notification = lambda content: sent.append(content) or True
+            notifier._store.replace_alerts({
+                "smart:disk:disk-0123456789ab": {
+                    "key": "smart:disk:disk-0123456789ab",
+                    "severity": "warning",
+                    "title": "硬盘 SN1 出现 SMART 异常",
+                    "detail": "x",
+                    "source": "SMART",
+                    "since": clock[0] - 100,
+                    "baseTitle": "硬盘 SN1 出现 SMART 异常",
+                    "unknown": False,
+                },
+            })
+            # Slow pass confirms a removal ...
+            notifier.update({"meta": {"smartReady": True, "hostname": "test"}, "storage": {"disks": []}, "alerts": []},
+                            removed_disks=[{"id": "disk-0123456789ab", "displayName": "SN1"}])
+            # ... then several fast snapshots arrive without removal info.
+            for _ in range(3):
+                notifier.update({"meta": {"smartReady": True, "hostname": "test"}, "storage": {"disks": []}, "alerts": []})
+            # Process once: the removal notice must survive.
+            notifier._event.set()
+            with notifier._lock:
+                snapshot = notifier._pending_snapshot
+                removed = notifier._pending_removed
+                notifier._pending_snapshot = None
+                notifier._pending_removed = []
+            notifier._process(snapshot, removed_disks=removed)
+            self.assertTrue(sent)
+            self.assertIn("硬盘已移除", sent[-1])
+            self.assertNotIn("恢复通知", sent[-1])
+
+    def test_identity_switch_persisted_only_after_successful_send(self):
+        clock = [datetime(2027, 1, 1, 1, 0, 0).timestamp()]
+        with tempfile.TemporaryDirectory() as directory:
+            notifier = nas_monitor.Notifier(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key_123",
+                state_path=Path(directory) / "notify-state.json",
+                daily_hour=23,
+                clock=lambda: clock[0],
+            )
+            sent = []
+            fail = [True]
+
+            def sender(content):
+                sent.append(content)
+                return not fail[0]
+
+            notifier._send_notification = sender
+            notifier._store.replace_alerts({
+                "smart:disk:disk-0123456789ab": {
+                    "key": "smart:disk:disk-0123456789ab",
+                    "severity": "warning",
+                    "title": "硬盘 SNSER-A 出现 SMART 异常",
+                    "detail": "x",
+                    "source": "SMART",
+                    "since": clock[0] - 100,
+                    "baseTitle": "硬盘 SNSER-A 出现 SMART 异常",
+                    "unknown": False,
+                },
+            })
+            with notifier._store.lock:
+                notifier._store.state["identitySwitches"] = {
+                    "disk-0123456789ab": {"display": "SNSER-A", "notifiedAt": clock[0] - 200}
+                }
+            snapshot = {
+                "meta": {"smartReady": True, "hostname": "test"},
+                "storage": {"disks": [{
+                    "id": "sda", "diskId": "disk-0123456789ab", "displayName": "WWN W1",
+                    "health": "WARNING", "smartAvailable": True, "issues": [{"name": "x", "raw": "1"}],
+                }]},
+                "alerts": [{
+                    "severity": "warning", "title": "硬盘 WWN W1 出现 SMART 异常",
+                    "detail": "x", "source": "SMART", "key": "smart:disk:disk-0123456789ab",
+                }],
+            }
+            # First send fails: the switch must NOT be persisted (the old
+            # display stays until a successful send).
+            notifier._process(snapshot)
+            with notifier._store.lock:
+                stored = notifier._store.state.get("identitySwitches", {}).get("disk-0123456789ab", {})
+                self.assertEqual(stored.get("display"), "SNSER-A")
+            # Retry succeeds: now the switch is persisted.
+            fail[0] = False
+            clock[0] += 120
+            notifier._process(snapshot)
+            with notifier._store.lock:
+                self.assertEqual(
+                    notifier._store.state["identitySwitches"]["disk-0123456789ab"]["display"],
+                    "WWN W1",
+                )
+            # A reload keeps it.
+            reloaded = nas_monitor.StateStore(directory)
+            self.assertEqual(
+                reloaded.state["identitySwitches"]["disk-0123456789ab"]["display"],
+                "WWN W1",
+            )
+
+    def test_migrated_legacy_alerts_listed_and_drop_rejects_normal_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = {
+                "smart:disk:sda": {"key": "smart:disk:sda", "severity": "warning", "title": "t", "detail": "x",
+                                   "source": "SMART", "since": 1.0, "baseTitle": "t", "unknown": False},
+            }
+            store = nas_monitor.StateStore(directory, migration_source=legacy)
+            import os
+            old_env = os.environ.get("HOMEPORT_STATE_DIR")
+            os.environ["HOMEPORT_STATE_DIR"] = directory
+            try:
+                entries = nas_monitor._list_legacy_alerts()
+                self.assertEqual([item["key"] for item in entries], ["smart:disk:sda"])
+                # A normal (non-legacy) key must be rejected.
+                self.assertFalse(nas_monitor._drop_legacy_alert("smart:disk:disk-0123456789ab", state_dir=directory))
+                # The legacy key is dropped and pendingMigrations cleaned.
+                self.assertTrue(nas_monitor._drop_legacy_alert("smart:disk:sda", state_dir=directory))
+                reloaded = nas_monitor.StateStore(directory)
+                self.assertNotIn("smart:disk:sda", reloaded.state["alerts"])
+                self.assertEqual(reloaded.state["pendingMigrations"], [])
+            finally:
+                if old_env is None:
+                    os.environ.pop("HOMEPORT_STATE_DIR", None)
+                else:
+                    os.environ["HOMEPORT_STATE_DIR"] = old_env
+
+    def test_checksum_mismatch_falls_back_and_dual_corruption_is_lost(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = nas_monitor.StateStore(directory)
+            with store.lock:
+                store.state["disks"]["disk-0123456789ab"] = {"id": "disk-0123456789ab", "serial": "S1"}
+            store.commit()
+            with store.lock:
+                store.state["disks"]["disk-0123456789cd"] = {"id": "disk-0123456789cd", "serial": "S2"}
+            store.commit()
+            # Tamper with the checksum: the primary must be rejected.
+            primary = json.loads((Path(directory) / "state.json").read_text())
+            primary["checksum"] = "0" * 64
+            (Path(directory) / "state.json").write_text(json.dumps(primary), encoding="utf-8")
+            reloaded = nas_monitor.StateStore(directory)
+            self.assertIn("disk-0123456789ab", reloaded.state["disks"])
+            # Corrupt both: state lost, no name inheritance.
+            (Path(directory) / "state.json").write_text("{broken", encoding="utf-8")
+            (Path(directory) / "state.json.bak").write_text("[]", encoding="utf-8")
+            reloaded = nas_monitor.StateStore(directory)
+            self.assertEqual(reloaded.state["disks"], {})
+            ids = nas_monitor.compute_disk_ids(
+                [{"id": "sda", "serial": "S1", "wwn": "W1"}], reloaded.state["disks"]
+            )
+            self.assertNotEqual(ids["sda"]["id"], "disk-0123456789ab")
+
+    def test_legacy_alert_auto_mapped_on_first_scan(self):
+        # With a first-scan snapshot available, a legacy smart:disk:sda key
+        # is mapped onto the stable disk ID of the disk now at sda.
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = {
+                "smart:disk:sda": {"key": "smart:disk:sda", "severity": "warning", "title": "t", "detail": "x",
+                                   "source": "SMART", "since": 1.0, "baseTitle": "t", "unknown": False},
+            }
+            scan = {"storage": {"disks": [{
+                "id": "sda", "serial": "SER-A", "wwn": "W1", "diskId": "disk-0123456789ab",
+            }]}}
+            (Path(directory) / "last-scan.json").write_text(json.dumps(scan), encoding="utf-8")
+            store = nas_monitor.StateStore(directory, migration_source=legacy)
+            self.assertIn("smart:disk:disk-0123456789ab", store.state["alerts"])
+            self.assertFalse(store.state["alerts"]["smart:disk:disk-0123456789ab"]["unknown"])
+            self.assertEqual(store.state["pendingMigrations"], [])
+
+    def test_legacy_alert_unmapped_when_disk_absent(self):
+        # No first scan, or the device is gone: the key stays unresolved.
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = {
+                "smart:disk:sda": {"key": "smart:disk:sda", "severity": "warning", "title": "t", "detail": "x",
+                                   "source": "SMART", "since": 1.0, "baseTitle": "t", "unknown": False},
+            }
+            store = nas_monitor.StateStore(directory, migration_source=legacy)
+            self.assertIn("smart:disk:sda", store.state["alerts"])
+            self.assertTrue(store.state["alerts"]["smart:disk:sda"]["unknown"])
+            self.assertEqual(store.state["pendingMigrations"], ["smart:disk:sda"])

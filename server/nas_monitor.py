@@ -1725,10 +1725,15 @@ def compute_disk_ids(
                     matched = True
         if matched_id is None:
             matched_id = "disk-" + uuid.uuid4().hex[:12]
-        # A disk is stable when it has at least one unique strong identifier
-        # (serial or WWN); "matched" only says whether an existing record
-        # was reused, which is irrelevant for first-time identification.
-        unstable = not (serial or wwn)
+        # A disk is stable only when it has at least one *unique* strong
+        # identifier (serial or WWN).  Duplicated or missing identifiers
+        # must not receive a long-term identity: they block removal
+        # confirmations and are never persisted.
+        stable_identity = (
+            (bool(serial) and serial_counts.get(serial) == 1)
+            or (bool(wwn) and wwn_counts.get(wwn) == 1)
+        )
+        unstable = not stable_identity
         result[name] = {
             "id": matched_id,
             "matched": matched,
@@ -1737,20 +1742,33 @@ def compute_disk_ids(
     return result
 
 
-def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | None = None, budget_seconds: float = 20.0) -> list[dict]:
+def collect_disks(
+    pool_members: dict[str, dict],
+    previous_disks: list[dict] | None = None,
+    budget_seconds: float = 20.0,
+) -> tuple[list[dict], bool, str]:
+    """Collect the physical disk list plus SMART data.
+
+    Returns ``(disks, list_ok, error)``.  ``list_ok`` is only true when the
+    disk list itself was read successfully (lsblk exit code 0, parseable
+    JSON, ``blockdevices`` a list); SMART failures never affect it.  A
+    failed list must never be mistaken for "all disks removed".
+    """
     lsblk = command_path("lsblk")
     if not lsblk:
-        return []
-    code, output, _ = run(
+        return [], False, "lsblk 未安装"
+    code, output, error = run(
         [lsblk, "-J", "-b", "-o", "NAME,MODEL,SERIAL,SIZE,TYPE,ROTA,TRAN,WWN"],
         timeout=5,
     )
     if code != 0 or not output:
-        return []
+        return [], False, (error or "lsblk 退出码 " + str(code)).strip()[:200]
     try:
         payload = json.loads(output)
     except ValueError:
-        return []
+        return [], False, "lsblk 输出不是合法 JSON"
+    if not isinstance(payload, dict) or not isinstance(payload.get("blockdevices"), list):
+        return [], False, "lsblk 输出缺少 blockdevices 列表"
 
     disks = []
     for item in payload.get("blockdevices", []):
@@ -1805,9 +1823,6 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
             "criticalWarning": None,
         })
 
-    if not disks:
-        return []
-
     previous_map = {item.get("id"): item for item in (previous_disks or []) if isinstance(item, dict)}
     present_devices = {str(disk.get("device")) for disk in disks}
     smart_type_cache_prune(present_devices)
@@ -1837,7 +1852,7 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
     if not smartctl:
         for disk in disks:
             disk["smartError"] = "smartctl 未安装"
-        return disks
+        return disks, True, ""
 
     deadline = time.monotonic() + max(2.0, budget_seconds)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(disks))) as executor:
@@ -1916,7 +1931,7 @@ def collect_disks(pool_members: dict[str, dict], previous_disks: list[dict] | No
         wear_before = as_int(previous.get("wearPercent"))
         if wear_now is not None and wear_before is not None and wear_now != wear_before:
             disk["wearDelta"] = wear_now - wear_before
-    return disks
+    return disks, True, ""
 
 
 def smart_messages(payload: dict | None) -> str:
@@ -3523,11 +3538,13 @@ class Notifier:
         self._clock = clock or time.time
         if state_path is not None:
             # Back-compat for tests/tools: a dedicated directory gets its
-            # own StateStore instead of the process-wide one.
+            # own StateStore instead of the process-wide one.  Migration is
+            # disabled here so a test/tool directory can never archive the
+            # global state files.
             self._store = StateStore(
                 Path(state_path).parent,
                 clock=self._clock,
-                migration_source=_load_legacy_alert_state(),
+                migration_source={},
             )
         else:
             self._store = shared_state_store()
@@ -3557,7 +3574,16 @@ class Notifier:
     def update(self, snapshot: dict, removed_disks: list[dict] | None = None) -> None:
         with self._lock:
             self._pending_snapshot = snapshot
-            self._pending_removed = list(removed_disks or [])
+            # Removal events must survive fast snapshots published between
+            # two notifications: append (deduplicated) instead of overwriting.
+            seen = {str(item.get("id")) for item in self._pending_removed if isinstance(item, dict)}
+            for item in removed_disks or []:
+                if not isinstance(item, dict):
+                    continue
+                disk_id = str(item.get("id") or "")
+                if disk_id and disk_id not in seen:
+                    seen.add(disk_id)
+                    self._pending_removed.append(item)
         self._event.set()
 
     def _run(self) -> None:
@@ -3572,6 +3598,17 @@ class Notifier:
                 removed_disks = self._pending_removed
                 self._pending_removed = []
             if snapshot is None:
+                # A removal event without a snapshot must not be lost.
+                if removed_disks:
+                    with self._lock:
+                        seen = {str(item.get("id")) for item in self._pending_removed if isinstance(item, dict)}
+                        for item in removed_disks:
+                            if isinstance(item, dict):
+                                disk_id = str(item.get("id") or "")
+                                if disk_id and disk_id not in seen:
+                                    seen.add(disk_id)
+                                    self._pending_removed.append(item)
+                    self._event.set()
                 continue
             try:
                 self._process(snapshot, removed_disks=removed_disks)
@@ -3663,11 +3700,14 @@ class Notifier:
 
         # D-002: a disk with an active alert whose display name switched
         # (SN -> WWN -> device) gets one "identity updated" notice per
-        # switch, persisted so it is not repeated.  Disks without active
-        # alerts only update their display, no message.
+        # switch.  The switch is only persisted AFTER the notification is
+        # delivered successfully, so a failed send retries instead of
+        # silently losing the notice.  Disks without active alerts only
+        # update their display, no message.
         identity_switch_lines: list[str] = []
+        pending_identity_updates: dict[str, dict] = {}
         with self._store.lock:
-            identity_state = self._store.state.setdefault("identitySwitches", {})
+            identity_state = self._store.state.get("identitySwitches") or {}
             for key, item in previous.items():
                 if not isinstance(item, dict) or key not in current_with_since:
                     continue
@@ -3685,8 +3725,8 @@ class Notifier:
                     identity_switch_lines.append(
                         "- 硬盘标识已更新：%s → %s（内部告警不变）" % (last_display, display)
                     )
-                identity_state[disk_key] = {"display": display, "notifiedAt": now}
-            self._store.commit_locked()
+                if last_display != display:
+                    pending_identity_updates[disk_key] = {"display": display, "notifiedAt": now}
 
         def signature(mapping):
             return {
@@ -3734,15 +3774,28 @@ class Notifier:
                     self._pending_alert = None
                     self._store.replace_alerts(delivered_alerts, last_alert_sent=now)
                     self._alert_retry_after = 0.0
+                    if pending_identity_updates:
+                        with self._store.lock:
+                            identity_state = self._store.state.setdefault("identitySwitches", {})
+                            identity_state.update(pending_identity_updates)
+                            self._store.commit_locked()
                 else:
                     self._pending_alert = (content, delivered_alerts)
                     self._alert_retry_after = now + self._retry_seconds
         else:
             # Keep the latest alert text for the next reminder or recovery.
             self._pending_alert = None
+            # Only persist when something actually changed; an unchanged
+            # alert set must not trigger a write + fsync every cycle.
             with self._store.lock:
-                self._store.state["alerts"] = current_with_since
-                self._store.commit_locked()
+                changed_state = self._store.state.get("alerts") != current_with_since
+                if pending_identity_updates:
+                    identity_state = self._store.state.setdefault("identitySwitches", {})
+                    identity_state.update(pending_identity_updates)
+                    changed_state = True
+                if changed_state:
+                    self._store.state["alerts"] = current_with_since
+                    self._store.commit_locked()
 
         local = time.localtime(now)
         today = time.strftime("%Y-%m-%d", local)
@@ -4305,8 +4358,34 @@ class Collector:
             with self._lock:
                 self._snapshot = snapshot
             self._fast_ready.set()
+            # Cache the latest disk list for legacy-alert migration on the
+            # next start; migration only reads it, never writes.
+            self._cache_last_scan(snapshot)
             if self._notifier is not None:
                 self._notifier.update(snapshot, removed_disks=removed_disks)
+
+    def _cache_last_scan(self, snapshot: dict) -> None:
+        temp_name = None
+        try:
+            disks = (snapshot.get("storage") or {}).get("disks") or []
+            if not disks:
+                return
+            payload = {"storage": {"disks": disks}}
+            path = self._state.dir / "last-scan.json"
+            fd, temp_name = tempfile.mkstemp(prefix=".last-scan-", dir=str(self._state.dir))
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            os.chmod(temp_name, 0o600)
+            os.replace(temp_name, path)
+            temp_name = None
+        except OSError as exc:
+            print("[state] last-scan cache failed:", type(exc).__name__, flush=True)
+        finally:
+            if temp_name:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
 
     @staticmethod
     def _merge_slow(slow: dict, fast: dict) -> dict:
@@ -4450,7 +4529,7 @@ class Collector:
                     "availableBytes": dataset.get("availBytes"),
                     "depth": root[0],
                 }
-        disks = collect_disks(members, previous_disks, self.slow_budget)
+        disks, list_ok, list_error = collect_disks(members, previous_disks, self.slow_budget)
         services = collect_services()
         md_arrays = collect_mdraid()
         docker = collect_docker()
@@ -4459,36 +4538,24 @@ class Collector:
         collect_memory_hardware(memory)
         identity["memory"] = memory
         ups = collect_ups()
-        # D-002: attach persistent internal IDs and stable display names.
-        disk_ids = self._apply_disk_identities(disks)
+        # D-002: identity assignment and the removal state machine commit in
+        # ONE state transaction (see _track_disk_presence); the scan result
+        # is computed here but only the in-memory view is attached.
         display_names = compute_display_names(disks)
         for disk in disks:
-            name = str(disk.get("id") or "")
-            info = disk_ids.get(name) or {}
-            disk["diskId"] = info.get("id")
-            disk["identityStable"] = bool(info.get("id")) and not info.get("unstable")
-            disk["displayName"] = display_names.get(name) or name
-        # D-002 scan result: only a completed disk list counts as a valid
-        # sweep; SMART availability is recorded per disk, never fails the
-        # whole round (a standby disk must not block removal confirmations).
-        scan_id = self._next_scan_id()
-        list_ok = disks is not None
+            disk["displayName"] = display_names.get(str(disk.get("id") or "")) or str(disk.get("id") or "")
         smart_sweep_ok = any(
             disk.get("smartAvailable") is not False or disk.get("standby")
             for disk in disks
         ) if disks else False
         disk_scan = {
-            "scanId": scan_id,
+            "scanId": None,
             "completedAt": iso_now(),
             "listOk": list_ok,
             "smartSweepOk": smart_sweep_ok,
-            "error": None,
-            "diskCount": len(disks or []),
-            "unidentified": [
-                str(disk.get("id"))
-                for disk in disks
-                if not (disk.get("diskId") and disk.get("identityStable"))
-            ],
+            "error": list_error or None,
+            "diskCount": len(disks),
+            "unidentified": [],
         }
         return {
             "pools": pools,
@@ -4504,83 +4571,113 @@ class Collector:
             "diskScan": disk_scan,
         }
 
-    def _next_scan_id(self) -> int:
-        with self._state.lock:
-            current = as_int(self._state.state.get("lastScanId")) or 0
-            next_id = current + 1
-            self._state.state["lastScanId"] = next_id
-            return next_id
+    def _apply_disk_scan(
+        self,
+        disks: list[dict],
+        scan: dict,
+    ) -> tuple[list[dict], bool]:
+        """One state transaction: identities + scanId + removal counting.
 
-    def _apply_disk_identities(self, disks: list[dict]) -> dict[str, dict]:
-        """Match present disks to stored identities and record new ones."""
-        with self._state.lock:
-            known = self._state.state.get("disks") or {}
-            assignments = compute_disk_ids(disks, known, now=time.time())
-            for name, info in assignments.items():
-                disk = next((item for item in disks if str(item.get("id")) == name), None)
-                if disk is None:
-                    continue
-                record = dict(known.get(info["id"]) or {})
-                record.update({
-                    "id": info["id"],
-                    "serial": str(disk.get("serial") or "").strip(),
-                    "wwn": str(disk.get("wwn") or "").strip(),
-                    "model": str(disk.get("model") or "").strip(),
-                    "sizeBytes": as_int(disk.get("sizeBytes")),
-                    "lastSeenAt": iso_now(),
-                    "firstSeenAt": record.get("firstSeenAt") or iso_now(),
-                })
-                known[info["id"]] = record
-            self._state.state["disks"] = known
-            self._state.commit_locked()
-            return assignments
-
-    def _track_disk_presence(self, disks: list[dict], scan: dict) -> list[dict]:
-        """Apply the presence/removal state machine after one slow pass.
-
-        Only successful scans advance the removal counter.  A disk still on
-        the list resets its counter; a missing disk adds one and is only
-        confirmed removed after three consecutive successful absences.  Any
-        unidentifiable disk present blocks confirmation for everyone, since
-        the missing disk could still be there with unreadable identifiers.
+        Only a successfully read disk list (``scan["listOk"]``) advances the
+        removal counter; a failed list must never be mistaken for "all disks
+        removed".  Identities, the scan counter and the removal counts are
+        committed together, so a crash can never leave the disk table and
+        the counters out of sync.  When the commit fails the new IDs are
+        NOT reported as confirmed: disks fall back to device-name display.
         """
         removed: list[dict] = []
         with self._state.lock:
+            list_ok = bool(scan.get("listOk"))
             stored = self._state.state.get("disks") or {}
+            assignments: dict[str, dict] = {}
+            if list_ok:
+                assignments = compute_disk_ids(disks, stored, now=time.time())
+                for name, info in assignments.items():
+                    if info.get("unstable"):
+                        # Never persist a long-term identity for a disk whose
+                        # strong identifiers are missing or duplicated.
+                        continue
+                    disk = next((item for item in disks if str(item.get("id")) == name), None)
+                    if disk is None:
+                        continue
+                    record = dict(stored.get(info["id"]) or {})
+                    record.update({
+                        "id": info["id"],
+                        "serial": str(disk.get("serial") or "").strip(),
+                        "wwn": str(disk.get("wwn") or "").strip(),
+                        "model": str(disk.get("model") or "").strip(),
+                        "sizeBytes": as_int(disk.get("sizeBytes")),
+                        "lastSeenAt": scan.get("completedAt"),
+                        "firstSeenAt": record.get("firstSeenAt") or scan.get("completedAt"),
+                    })
+                    stored[info["id"]] = record
+                # Attach the confirmed IDs to the in-memory disks.
+                for disk in disks:
+                    info = assignments.get(str(disk.get("id") or "")) or {}
+                    disk_id = info.get("id") if not info.get("unstable") else None
+                    disk["diskId"] = disk_id
+                    disk["identityStable"] = bool(disk_id)
+                scan["scanId"] = (as_int(self._state.state.get("lastScanId")) or 0) + 1
+                self._state.state["lastScanId"] = scan["scanId"]
+                scan["unidentified"] = [
+                    str(disk.get("id"))
+                    for disk in disks
+                    if not disk.get("diskId")
+                ]
+            else:
+                # Failed list: keep previous identities in the snapshot but
+                # do not advance anything.
+                for disk in disks:
+                    disk["diskId"] = None
+                    disk["identityStable"] = False
+                scan["unidentified"] = [str(disk.get("id")) for disk in disks]
             present_ids = {
                 str(disk.get("diskId"))
                 for disk in disks
                 if disk.get("diskId")
             }
-            unidentified = bool(scan.get("unidentified")) or not scan.get("listOk")
-            for disk_id, record in list(stored.items()):
-                if not isinstance(record, dict):
-                    continue
-                if disk_id in present_ids:
-                    record["missingSuccessfulScans"] = 0
-                    record["present"] = True
-                    record["lastSeenAt"] = scan.get("completedAt")
-                    continue
-                if unidentified:
-                    # Cannot confirm removal while any disk is unidentifiable.
-                    continue
-                count = as_int(record.get("missingSuccessfulScans")) or 0
-                count += 1
-                record["missingSuccessfulScans"] = count
-                record["present"] = False
-                if count >= MISSING_SCAN_CONFIRMATIONS and not record.get("removed"):
-                    record["removed"] = True
-                    record["removedAt"] = scan.get("completedAt")
-                    removed.append({
-                        "id": disk_id,
-                        "serial": str(record.get("serial") or "").strip(),
-                        "wwn": str(record.get("wwn") or "").strip(),
-                        "model": str(record.get("model") or "").strip(),
-                        "displayName": _disk_display_from_record(record),
-                    })
+            # Any disk that is physically present but cannot be identified
+            # (no unique SN/WWN, or identifiers unreadable) blocks removal
+            # counting for everyone: the missing disk could still be there
+            # with unreadable identifiers.  A failed list also blocks.
+            unidentified = bool(scan.get("unidentified")) or not list_ok
+            if list_ok:
+                for disk_id, record in list(stored.items()):
+                    if not isinstance(record, dict):
+                        continue
+                    if disk_id in present_ids:
+                        record["missingSuccessfulScans"] = 0
+                        record["present"] = True
+                        record["lastSeenAt"] = scan.get("completedAt")
+                        continue
+                    if unidentified:
+                        # Cannot confirm removal while any disk is unidentifiable.
+                        continue
+                    count = as_int(record.get("missingSuccessfulScans")) or 0
+                    count += 1
+                    record["missingSuccessfulScans"] = count
+                    record["present"] = False
+                    if count >= MISSING_SCAN_CONFIRMATIONS and not record.get("removed"):
+                        record["removed"] = True
+                        record["removedAt"] = scan.get("completedAt")
+                        removed.append({
+                            "id": disk_id,
+                            "serial": str(record.get("serial") or "").strip(),
+                            "wwn": str(record.get("wwn") or "").strip(),
+                            "model": str(record.get("model") or "").strip(),
+                            "displayName": _disk_display_from_record(record),
+                        })
             self._state.state["disks"] = stored
-            self._state.commit_locked()
-        return removed
+            committed = self._state.commit_locked()
+            if not committed:
+                # A failed commit means the new IDs are not confirmed; do
+                # not hand them to the snapshot or the alert layer.
+                for disk in disks:
+                    disk["diskId"] = None
+                    disk["identityStable"] = False
+                scan["unidentified"] = [str(disk.get("id")) for disk in disks]
+                removed = []
+        return removed, committed
 
     def _slow_worker(self, fast: dict) -> None:
         """Collect SMART/ZFS/services in the background so fast snapshots keep flowing."""
@@ -4593,8 +4690,10 @@ class Collector:
             slow = self._collect_slow(fast, previous_disks)
             duration = int((time.monotonic() - started) * 1000)
             scan = slow.get("diskScan") or {}
-            if scan.get("listOk"):
-                removed_disks = self._track_disk_presence(slow.get("disks") or [], scan)
+            # One transaction per slow pass; also handles failed lists (the
+            # counter simply does not advance).
+            removed_disks, _committed = self._apply_disk_scan(slow.get("disks") or [], scan)
+            slow["diskScan"] = scan
             with self._slow_lock:
                 self._slow = slow
                 self._slow_attempt_at = time.time()
@@ -5041,15 +5140,47 @@ def _migrate_legacy_state(
 ) -> dict:
     """Migrate old alerts and md baseline into the v2 state.
 
-    Alert keys keep their legacy device names so existing alerts stay
-    deduplicated; they stay unresolved (unknown) until a later successful
-    scan maps them onto a stable disk ID.  ``pendingMigrations`` is the list
-    of unresolved legacy keys; it is dropped once every key is resolved.
+    When a first-scan snapshot is supplied, legacy ``smart:disk:<dev>`` /
+    ``thermal:disk:<dev>`` keys are mapped onto the stable disk ID of the
+    disk that currently carries that device name and unique serial/WWN;
+    ambiguous or missing mappings stay unresolved (unknown) and are listed
+    in ``pendingMigrations`` for manual review.
     """
     result = {"alerts": {}, "migrated": False, "unresolved": []}
     legacy_alerts = state.get("legacyAlerts") or {}
     alerts = state.get("alerts") or {}
     migrated_any = False
+    # Map legacy device-name keys onto stable disk IDs when possible.
+    disk_by_name: dict[str, dict] = {}
+    serial_counts: Counter = Counter()
+    wwn_counts: Counter = Counter()
+    for snapshot in snapshots or []:
+        for disk in (snapshot.get("storage", {}) or {}).get("disks", []) or []:
+            if not isinstance(disk, dict):
+                continue
+            name = str(disk.get("id") or "")
+            if name:
+                disk_by_name[name] = disk
+            serial = str(disk.get("serial") or "").strip()
+            wwn = str(disk.get("wwn") or "").strip()
+            if serial:
+                serial_counts[serial] += 1
+            if wwn:
+                wwn_counts[wwn] += 1
+
+    def _stable_disk_id(name: str) -> str | None:
+        disk = disk_by_name.get(name)
+        if not disk:
+            return None
+        disk_id = str(disk.get("diskId") or "").strip()
+        if not DISK_ID_RE.fullmatch(disk_id):
+            return None
+        serial = str(disk.get("serial") or "").strip()
+        wwn = str(disk.get("wwn") or "").strip()
+        if (serial and serial_counts.get(serial) == 1) or (wwn and wwn_counts.get(wwn) == 1):
+            return disk_id
+        return None
+
     for key, item in legacy_alerts.items():
         if not isinstance(item, dict):
             continue
@@ -5058,18 +5189,27 @@ def _migrate_legacy_state(
             continue
         if not key.startswith(SLOW_ALERT_PREFIXES) or key in GENERIC_ALERT_KEYS:
             continue
+        target_key = key
+        for prefix in ("smart:disk:", "thermal:disk:"):
+            if key.startswith(prefix):
+                stable_id = _stable_disk_id(key[len(prefix):])
+                if stable_id:
+                    target_key = prefix + stable_id
+                break
+        if target_key in alerts:
+            continue
         entry = {
-            "key": key,
+            "key": target_key,
             "severity": str(item.get("severity") or "warning").lower(),
             "title": str(item.get("title") or "异常"),
             "detail": str(item.get("detail") or ""),
             "source": str(item.get("source") or ""),
             "since": as_float(item.get("since")) or None,
             "baseTitle": str(item.get("baseTitle") or item.get("title") or "异常"),
-            "unknown": True,
+            "unknown": target_key == key,
             "legacy": True,
         }
-        alerts[key] = entry
+        alerts[target_key] = entry
         migrated_any = True
     state["alerts"] = alerts
     state["migrated"] = migrated_any
@@ -5089,26 +5229,38 @@ def _migrate_legacy_state(
 
 
 def _list_legacy_alerts() -> list[dict]:
-    """Read-only view of old-format alerts still awaiting migration."""
+    """Read-only view of old-format alerts still awaiting resolution.
+
+    After migration the unresolved keys live in ``pendingMigrations`` and
+    their entries in ``alerts`` carry ``legacy: true``; the pre-migration
+    ``notify-state.json`` is only consulted while it still exists.
+    """
     entries = []
-    for path in (_default_state_path(), _state_dir_path() / "state.json"):
+    seen = set()
+    for path in (_state_dir_path() / "state.json", _default_state_path()):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
             continue
-        legacy = data.get("legacyAlerts") or {}
-        alerts = data.get("alerts") or {}
-        for key, item in (legacy.items() if isinstance(legacy, dict) else []):
-            if not isinstance(item, dict):
+        alerts = data.get("alerts") if isinstance(data.get("alerts"), dict) else {}
+        pending = data.get("pendingMigrations") if isinstance(data.get("pendingMigrations"), list) else []
+        legacy = data.get("legacyAlerts") if isinstance(data.get("legacyAlerts"), dict) else {}
+        keys = set(pending) | {key for key, item in legacy.items() if isinstance(item, dict)}
+        for key in sorted(keys):
+            if key in seen:
                 continue
+            seen.add(key)
+            item = alerts.get(key) if isinstance(alerts.get(key), dict) else legacy.get(key)
+            if not isinstance(item, dict):
+                item = {}
             entries.append({
                 "key": str(key),
                 "severity": str(item.get("severity") or ""),
                 "title": str(item.get("title") or ""),
-                "unknown": bool(key in (alerts or {}) and isinstance(alerts.get(key), dict) and alerts[key].get("unknown")),
-                "source": "legacy" if not (alerts or {}).get(key) else "v2-unresolved",
+                "unknown": bool(item.get("unknown")),
+                "source": "v2-unresolved" if key in alerts else "legacy",
             })
         if entries:
             break
@@ -5116,7 +5268,12 @@ def _list_legacy_alerts() -> list[dict]:
 
 
 def _drop_legacy_alert(key: str, state_dir: str | Path | None = None) -> bool:
-    """Remove one unresolved legacy alert; never touches disk identities."""
+    """Remove one unresolved legacy alert; never touches disk identities.
+
+    Only keys listed in ``pendingMigrations`` (or legacy-format entries
+    still present) may be dropped; normal ``smart:disk:<uuid>`` alerts are
+    rejected.  ``pendingMigrations`` is cleaned up in the same commit.
+    """
     directory = Path(state_dir) if state_dir else _state_dir_path()
     path = directory / "state.json"
     try:
@@ -5126,13 +5283,18 @@ def _drop_legacy_alert(key: str, state_dir: str | Path | None = None) -> bool:
         return False
     if not isinstance(data, dict) or not isinstance(data.get("alerts"), dict):
         return False
-    removed = data["alerts"].pop(key, None)
-    if removed is None:
+    pending = data.get("pendingMigrations") if isinstance(data.get("pendingMigrations"), list) else []
+    legacy = data.get("legacyAlerts") if isinstance(data.get("legacyAlerts"), dict) else {}
+    if key not in pending and key not in legacy:
         return False
+    removed = data["alerts"].pop(key, None)
+    if removed is None and key not in legacy:
+        return False
+    if isinstance(data.get("pendingMigrations"), list):
+        data["pendingMigrations"] = [item for item in pending if item != key]
     store = StateStore(directory, clock=time.time)
     store.replace_snapshot(data)
-    store.commit()
-    return True
+    return store.commit()
 
 
 class StateStore:
@@ -5175,13 +5337,49 @@ class StateStore:
             "lastDaily": None,
             "lastAlertSent": None,
             "pendingMigrations": [],
+            "identitySwitches": {},
         }
 
     # -- validation -------------------------------------------------------
 
     @staticmethod
-    def _valid_snapshot(payload) -> bool:
-        return isinstance(payload, dict) and payload.get("version") == STATE_SCHEMA_VERSION and isinstance(payload.get("disks"), dict)
+    def _snapshot_checksum(payload: bytes) -> str:
+        return hashlib.sha256(payload).hexdigest()
+
+    @classmethod
+    def _valid_snapshot(cls, payload) -> bool:
+        """Structural validation plus checksum; a bad snapshot is ignored."""
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("version") != STATE_SCHEMA_VERSION:
+            return False
+        if not isinstance(payload.get("disks"), dict):
+            return False
+        if not isinstance(payload.get("alerts"), dict):
+            return False
+        if not isinstance(payload.get("mdExpected"), dict):
+            return False
+        if not isinstance(payload.get("identitySwitches", {}), dict):
+            return False
+        if not isinstance(payload.get("pendingMigrations", []), list):
+            return False
+        generation = payload.get("generation")
+        if not isinstance(generation, int) or generation < 0:
+            return False
+        last_scan = payload.get("lastScanId")
+        if last_scan is not None and (not isinstance(last_scan, int) or last_scan < 0):
+            return False
+        checksum = payload.get("checksum")
+        if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+            return False
+        body = {key: value for key, value in payload.items() if key != "checksum"}
+        try:
+            canonical = json.dumps(
+                body, ensure_ascii=False, indent=2, sort_keys=True
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            return False
+        return cls._snapshot_checksum(canonical) == checksum
 
     def _read_snapshot(self, path: Path):
         try:
@@ -5196,7 +5394,9 @@ class StateStore:
         backup = self._read_snapshot(self.backup)
         chosen = None
         if primary and backup:
-            chosen = primary if as_int(primary.get("generation")) or 0 >= as_int(backup.get("generation")) or 0 else backup
+            p_gen = as_int(primary.get("generation")) or 0
+            b_gen = as_int(backup.get("generation")) or 0
+            chosen = primary if p_gen >= b_gen else backup
         elif primary:
             chosen = primary
         elif backup:
@@ -5222,6 +5422,9 @@ class StateStore:
         converted into the v2 shape and archived into ``legacy-v1/`` so
         they are never read again.
         """
+        if self._migration_source is not None and not self._migration_source:
+            # Explicitly disabled (tests/tools): never touch global files.
+            return
         if self._migration_source is None and self.primary.exists():
             return
         legacy_md = _load_legacy_md_expected()
@@ -5234,19 +5437,40 @@ class StateStore:
             if (self._migration_source is not None) or _default_state_path().exists():
                 _archive_legacy_state_files()
             return
+        # Pass the first successful scan (if available) so legacy device-name
+        # alert keys can be mapped onto stable disk IDs immediately.
+        first_scan = self._first_scan_snapshot()
         result = _migrate_legacy_state(
             {"legacyAlerts": legacy_alerts, "legacyMdExpected": legacy_md},
-            [],
+            [first_scan] if first_scan else [],
         )
         alerts = result["alerts"]
         state = self._empty_state()
         state["alerts"] = alerts
         state["mdExpected"] = result.get("mdExpected") or {}
-        state["pendingMigrations"] = result["unresolved"]
+        state["pendingMigrations"] = [
+            key for key in result["unresolved"]
+            if isinstance(alerts.get(key), dict) and alerts[key].get("unknown")
+        ]
         self.state = state
         if not self.primary.exists():
             self.commit()
         _archive_legacy_state_files()
+
+    def _first_scan_snapshot(self) -> dict | None:
+        """Best-effort read of the last published snapshot for migration.
+
+        The collector publishes to memory only; the migration helper uses
+        whatever disk list is most recent in the state store or a cached
+        snapshot file.  Returns None when unavailable (migration then keeps
+        legacy keys unresolved, which is safe).
+        """
+        path = self.dir / "last-scan.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
 
     # -- access -----------------------------------------------------------
 
@@ -5315,6 +5539,14 @@ class StateStore:
         generation = as_int(self.state.get("generation")) or 0
         self.state["generation"] = generation + 1
         self.state["updatedAt"] = iso_at(self._clock())
+        self.state.pop("checksum", None)
+        body = json.dumps(
+            self.state,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        ).encode("utf-8")
+        self.state["checksum"] = self._snapshot_checksum(body)
         payload = json.dumps(
             self.state,
             ensure_ascii=False,

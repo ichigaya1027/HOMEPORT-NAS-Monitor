@@ -690,6 +690,8 @@ def build_storage_usage(
             name for name in root_chain
             if (devices.get(name) or {}).get("kind") == "disk"
         ]
+        # Nested md arrays are theoretically possible; prefer the outermost
+        # (first in the dependency chain) but never crash on an empty list.
         system_md_name = root_md_names[0] if root_md_names else None
         for name in root_md_names:
             md_roles[name] = "system"

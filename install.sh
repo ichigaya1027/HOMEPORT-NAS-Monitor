@@ -417,6 +417,8 @@ elif [[ -n "${FORGET_MD_SHRINK}" ]]; then
     current_md="$(sed -n 's/.*NAS_MONITOR_MD_EXPECTED=\(md[0-9]*\)=.*/\1/p' "${MD_EXPECTED_DROPIN}" | head -n 1)"
     [[ "${current_md}" == "${FORGET_MD_SHRINK}" ]] || die "${MD_EXPECTED_DROPIN} 中不是 ${FORGET_MD_SHRINK} 的缩容接受配置"
     rm -f "${MD_EXPECTED_DROPIN}"
+    # Clean up the drop-in directory when it became empty.
+    rmdir "${NVME_DROPIN_DIR}" 2>/dev/null || true
     echo "==> 已取消 ${FORGET_MD_SHRINK} 的缩容接受，恢复自动冗余检查"
   else
     echo "==> 未发现缩容接受配置，跳过"
